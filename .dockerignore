@@ -1,0 +1,21 @@
+node_modules
+.git
+config.json
+appState*.json
+data*.json
+felix-stats.json
+bot-status*.json
+backups
+*.env
+*.zip
+*.tar.gz
+
+# Runtime status and temporary files
+felix-panel-status*.json
+session-cache/
+media-cache/
+*.log
+*.pem
+*.key
+.env
+.env.*

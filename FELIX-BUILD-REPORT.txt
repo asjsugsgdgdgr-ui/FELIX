@@ -1,0 +1,47 @@
+FELIX FULL PACKAGE — SYSTEM STATUS / SECURITY LAYERS UPDATE
+
+PACKAGE
+- FELIX Messenger bot with two-session control panel and Music Center.
+- Runtime target: Node.js 24 or newer (Docker base image: node:24-slim).
+- Persistent runtime data directory: /data (FELIX_DATA_DIR=/data).
+
+LATEST STATUS IMAGE CHANGES
+- /جلسة creates a fresh PNG on every invocation and sends it as an image attachment.
+- Removed bot uptime from the status card to avoid confusing it with system/interface uptime.
+- System uptime is read from the host kernel via os.uptime().
+- Control-panel uptime is read from the panel process start timestamp and advanced using the live heartbeat.
+- Displays actual CPU model, logical CPU core count, architecture, Node version, OS, load averages, process memory, and host total memory.
+- Displays two independent bot-session states, without substituting their uptime for system or panel uptime.
+- Shows eight implemented security controls with enabled/disabled state derived from the running panel configuration/code:
+  1. Required private password (minimum 12 UTF-8 bytes)
+  2. Random authenticated session token
+  3. Login attempt throttling
+  4. HttpOnly + SameSite cookie attributes
+  5. HTTP security headers
+  6. Content Security Policy for the panel
+  7. Request body size limit
+  8. Static-file path traversal protection
+- Cairo capture timestamp and current statistics remain included.
+- Unique temporary PNG is removed after send success or failure.
+
+OTHER FEATURES RETAINED
+- Two independent sessions and session settings.
+- Music command aliases /mu, /أغنية, /اغنية, /song, /music.
+- Music Center checks yt-search, yt-dlp, and FFmpeg readiness.
+- Previous social auto-download command/module remains removed.
+- Command dispatcher compatibility, FCA send/reply compatibility, session storage isolation,
+  and existing command tests retained.
+
+VALIDATION
+- Full test suite: 60/60 passed after adding checks for system uptime, CPU metadata, and
+  actual protection-layer status values.
+- JavaScript syntax check passed for all source files.
+- Status PNG visually rendered and inspected at 1200x1120.
+- Real Railway deployment, real Facebook sessions, and live YouTube download are not
+  claimed as tested; those require the user's credentials and deployment environment.
+
+DEPLOYMENT
+- Set PANEL_PASSWORD to a private value of at least 12 bytes.
+- Mount persistent Railway Volume at /data and set FELIX_DATA_DIR=/data.
+- Upload a separate valid appState JSON for session 1 and session 2 through the panel.
+- Docker installs Node 24, FFmpeg, yt-dlp, ImageMagick, librsvg, and fonts.

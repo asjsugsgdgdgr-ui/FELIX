@@ -1,0 +1,22 @@
+{
+  "name": "felix-messenger-bot",
+  "version": "1.0.0",
+  "description": "FELIX Messenger bot with a two-session web control panel",
+  "main": "index.js",
+  "scripts": {
+    "start": "node panel.js",
+    "start:bot": "node FELIX/index.js",
+    "test": "node --test FELIX/tests/*.test.js"
+  },
+  "dependencies": {
+    "@dongdev/fca-unofficial": "4.0.3",
+    "axios": "^1.21.0",
+    "yt-search": "^2.13.1"
+  },
+  "overrides": {
+    "es5-ext": "0.10.53"
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}
