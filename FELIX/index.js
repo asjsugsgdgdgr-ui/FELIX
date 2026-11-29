@@ -1401,6 +1401,21 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
           await sendMessageAsync(api, `✅ تم تغيير اسم القروب إلى: ${restText}`, event.threadID, event.messageID).catch(() => {});
           return;
         }
+        if (["فك", "الغاء", "إلغاء", "unname"].includes(firstWord)) {
+          const d = loadData();
+          if (d?.savedGroupNames && Object.prototype.hasOwnProperty.call(d.savedGroupNames, selectedTarget.threadID)) {
+            delete d.savedGroupNames[selectedTarget.threadID];
+            saveData(d);
+          }
+          groupNameLastAttempt.delete(String(selectedTarget.threadID));
+          await sendMessageAsync(
+            api,
+            `🔓 تم إيقاف حماية اسم القروب (${selectedTarget.name}) ولن يسترجعه البوت تلقائياً.`,
+            event.threadID,
+            event.messageID
+          ).catch(() => {});
+          return;
+        }
 
         if (["كنية", "nick"].includes(firstWord)) {
           const nickParts = restText.split(/\s+/);
