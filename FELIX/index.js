@@ -11,8 +11,8 @@ const { canExecuteCommand } = require("./command-access");
 const { createMessageActivity } = require("./message-activity");
 const installSendMessageCompat = require("./send-message-compat");
 
-process.on("uncaughtException", (err) => console.log("خطأ:", err.message));
-process.on("unhandledRejection", (reason) => console.log("خطأ:", reason));
+process.on("uncaughtException", (err) => console.log("خطأ:", err?.message || err));
+process.on("unhandledRejection", (reason) => console.log("خطأ:", reason?.message || reason));
 
 const savedConfig = (() => {
   try { return JSON.parse(fs.readFileSync(path.join(DATA_DIR, "config.json"), "utf8")); }
@@ -22,6 +22,7 @@ const SESSION_ID = String(process.env.FELIX_SESSION_ID || "1");
 if (!/^[123]$/.test(SESSION_ID)) throw new Error("رقم الجلسة غير صالح");
 const SESSION_SUFFIX = SESSION_ID === "1" ? "" : SESSION_ID;
 const SESSION_FILE = path.join(DATA_DIR, "appState" + SESSION_SUFFIX + ".json");
+const COOKIES_BACKUP_FILE = path.join(DATA_DIR, "cookies" + SESSION_SUFFIX + ".txt");
 const DATA_FILE = path.join(DATA_DIR, "data" + SESSION_SUFFIX + ".json");
 const STATUS_FILE = path.join(DATA_DIR, "bot-status" + SESSION_SUFFIX + ".json");
 const CUSTOM_COMMANDS_FILE = path.join(DATA_DIR, "custom-commands" + SESSION_SUFFIX + ".json");
@@ -90,19 +91,132 @@ const config = {
   DEV_PROFILE_URL: String(sessionConfig.DEV_PROFILE_URL || savedConfig.DEV_PROFILE_URL || DEVELOPER_PROFILE_URL)
 };
 
-
 const appState = JSON.parse(fs.readFileSync(SESSION_FILE, "utf8"));
 
 function loadData() {
   try {
     return JSON.parse(fs.readFileSync(DATA_FILE, "utf8"));
   } catch {
-    return { prefix: "/", freePrefix: false, protected: {}, savedMessages: [], owners: [], admins: [], locked: {}, autoReplyMessages: [], autoReplyEnabled: {} };
+    return {
+      prefix: "/",
+      freePrefix: false,
+      protected: {},
+      savedMessages: [],
+      owners: [],
+      admins: [],
+      locked: {},
+      autoReplyMessages: [],
+      autoReplyEnabled: {},
+      appstateAutoRenew: false
+    };
   }
 }
 
 function saveData(data) {
   fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, 2));
+}
+
+// عند بدء تشغيل البوت تكون ميزة تجديد الكوكيز متوقفة دائماً
+(() => {
+  const initialData = loadData();
+  if (initialData.appstateAutoRenew !== false) {
+    initialData.appstateAutoRenew = false;
+    saveData(initialData);
+  }
+})();
+
+function formatUptime(ms) {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const days = Math.floor(totalSec / 86400);
+  const hours = Math.floor((totalSec % 86400) / 3600);
+  const minutes = Math.floor((totalSec % 3600) / 60);
+  const seconds = totalSec % 60;
+  const parts = [];
+  if (days > 0) parts.push(`${days}ي`);
+  if (hours > 0) parts.push(`${hours}س`);
+  if (minutes > 0) parts.push(`${minutes}د`);
+  parts.push(`${seconds}ث`);
+  return parts.join(" ");
+}
+
+function formatRamUsage() {
+  const usedBytes = process.memoryUsage().rss;
+  const usedMb = (usedBytes / (1024 * 1024)).toFixed(1);
+  const totalMb = (os.totalmem() / (1024 * 1024)).toFixed(0);
+  return `${usedMb} MB / ${totalMb} MB`;
+}
+
+async function fetchPinterestImages(query, limit = 5) {
+  const cleanQuery = String(query || "").trim();
+  if (!cleanQuery) return [];
+
+  const urls = new Set();
+
+  // 1. محاولة استخدام BaseSearchResource عبر نقطة موارد بنترست العامة
+  try {
+    const sourceUrl = `/search/pins/?q=${encodeURIComponent(cleanQuery)}`;
+    const resourceData = encodeURIComponent(JSON.stringify({
+      options: {
+        query: cleanQuery,
+        scope: "pins",
+        page_size: Math.max(limit * 4, 15)
+      },
+      context: {}
+    }));
+    const apiUrl = `https://www.pinterest.com/resource/BaseSearchResource/get/?source_url=${encodeURIComponent(sourceUrl)}&data=${resourceData}`;
+
+    const res = await fetch(apiUrl, {
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept": "application/json, text/javascript, */*; q=0.01",
+        "X-Requested-With": "XMLHttpRequest",
+        "Referer": `https://www.pinterest.com${sourceUrl}`
+      },
+      signal: AbortSignal.timeout(12000)
+    });
+
+    if (res.ok) {
+      const json = await res.json();
+      const results = json?.resource_response?.data?.results;
+      if (Array.isArray(results)) {
+        for (const item of results) {
+          const origUrl = item?.images?.orig?.url;
+          const largeUrl = item?.images?.["736x"]?.url || item?.images?.["564x"]?.url;
+          const chosen = origUrl || largeUrl;
+          if (typeof chosen === "string" && /^https?:\/\//i.test(chosen)) {
+            urls.add(chosen);
+            if (urls.size >= limit) break;
+          }
+        }
+      }
+    }
+  } catch {}
+
+  // 2. بديل احتياطي عبر استخراج روابط صور i.pinimg.com من صفحة البحث
+  if (urls.size < limit) {
+    try {
+      const searchPageUrl = `https://www.pinterest.com/search/pins/?q=${encodeURIComponent(cleanQuery)}`;
+      const res = await fetch(searchPageUrl, {
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+          "Accept-Language": "en-US,en;q=0.9"
+        },
+        signal: AbortSignal.timeout(12000)
+      });
+
+      if (res.ok) {
+        const html = await res.text();
+        const matches = html.match(/https:\/\/i\.pinimg\.com\/(?:originals|736x|564x)\/[a-zA-Z0-9_/.-]+\.(?:jpg|jpeg|png|webp)/gi) || [];
+        for (const match of matches) {
+          const highRes = match.replace(/\/(?:736x|564x)\//, "/originals/");
+          urls.add(highRes);
+          if (urls.size >= limit) break;
+        }
+      }
+    } catch {}
+  }
+
+  return [...urls].slice(0, limit);
 }
 
 const commands = {};
@@ -205,6 +319,127 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
   const BOT_ID = api.getCurrentUserID();
   currentBotId = BOT_ID;
 
+  const threadTitleCache = new Map();
+
+  async function resolveGroupTitle(threadID, eventObj) {
+    const tid = String(threadID || "").trim();
+    if (!tid) return "";
+
+    const directTitle = String(eventObj?.threadName || eventObj?.groupName || "").trim();
+    if (directTitle) {
+      threadTitleCache.set(tid, { name: directTitle, at: Date.now() });
+      return directTitle;
+    }
+
+    const cached = threadTitleCache.get(tid);
+    if (cached && Date.now() - cached.at < 120000) {
+      return cached.name;
+    }
+
+    try {
+      const d = loadData();
+      const knownGroup = Array.isArray(d?.botGroups)
+        ? d.botGroups.find(g => g && String(g.id) === tid && g.name)
+        : null;
+      if (knownGroup?.name) {
+        const name = String(knownGroup.name).trim();
+        threadTitleCache.set(tid, { name, at: Date.now() });
+        return name;
+      }
+    } catch {}
+
+    try {
+      const infos = await getThreadInfoSafe(api, [tid]);
+      const info = infos && infos[tid];
+      const fetchedName = String(info?.threadName || info?.name || "").trim();
+      if (fetchedName) {
+        threadTitleCache.set(tid, { name: fetchedName, at: Date.now() });
+        return fetchedName;
+      }
+    } catch {}
+
+    return "";
+  }
+
+  // ===== إدارة تجديد AppState / الكوكيز =====
+  let appStateRenewInterval = null;
+
+  async function renewAppStateCookies() {
+    try {
+      const getter = typeof api.getAppState === "function"
+        ? api.getAppState.bind(api)
+        : (typeof api.getCookies === "function" ? api.getCookies.bind(api) : null);
+
+      if (!getter) {
+        return { ok: false, reason: "دالة استخراج الكوكيز غير متوفرة في الجلسة الحالية." };
+      }
+
+      const freshState = await new Promise((resolve, reject) => {
+        try {
+          if (getter.length >= 1) {
+            getter((e, res) => (e ? reject(e) : resolve(res)));
+          } else {
+            Promise.resolve(getter()).then(resolve, reject);
+          }
+        } catch (e) {
+          reject(e);
+        }
+      });
+
+      if (!Array.isArray(freshState) || !freshState.length) {
+        return { ok: false, reason: "لم يتم إرجاع كوكيز صالحة." };
+      }
+
+      fs.writeFileSync(SESSION_FILE, JSON.stringify(freshState, null, 2));
+
+      const netscapeLines = [
+        "# Netscape HTTP Cookie File",
+        "# Generated by FELIX AppState Renewer",
+        ...freshState
+          .filter(c => c && c.key)
+          .map(c => {
+            const domain = String(c.domain || ".facebook.com");
+            const flag = domain.startsWith(".") ? "TRUE" : "FALSE";
+            const cookiePath = String(c.path || "/");
+            const secure = c.secure ? "TRUE" : "FALSE";
+            const expiry = Number(c.expirationDate) > 0
+              ? Math.floor(Number(c.expirationDate))
+              : Math.floor(Date.now() / 1000) + 86400 * 30;
+            return `${domain}\t${flag}\t${cookiePath}\t${secure}\t${expiry}\t${c.key}\t${c.value ?? ""}`;
+          })
+      ];
+      fs.writeFileSync(COOKIES_BACKUP_FILE, netscapeLines.join("\n") + "\n");
+
+      return { ok: true, count: freshState.length };
+    } catch (e) {
+      return { ok: false, reason: e?.message || String(e) };
+    }
+  }
+
+  function startAppStateAutoRenew() {
+    if (appStateRenewInterval) clearInterval(appStateRenewInterval);
+    appStateRenewInterval = setInterval(async () => {
+      const current = loadData();
+      if (!current.appstateAutoRenew) {
+        stopAppStateAutoRenew();
+        return;
+      }
+      const res = await renewAppStateCookies();
+      if (res.ok) {
+        console.log(`🔄 تم تجديد الكوكيز (appState) تلقائياً (${res.count} عنصر).`);
+      } else {
+        console.log(`⚠️ تعذر التجديد التلقائي للكوكيز: ${res.reason}`);
+      }
+    }, 15 * 60 * 1000);
+  }
+
+  function stopAppStateAutoRenew() {
+    if (appStateRenewInterval) {
+      clearInterval(appStateRenewInterval);
+      appStateRenewInterval = null;
+    }
+  }
+
   const messageActivity = createMessageActivity({
     developerIds: config.DEV_IDS,
     react: async (messageID, threadID) => {
@@ -215,14 +450,11 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
     }
   });
 
-
-  // Adapt the new FCA method names to the legacy FELIX command surface.
   const fcaCompat = require("./fca-compat")(api);
   console.log("[FCA COMPAT] Installed:", fcaCompat.installed.join(", ") || "native methods");
 
   installThreadOperationGuard(api);
 
-  // Restore saved nickname protections for this session
   const nicknameCommand = commands["nick"];
   if (nicknameCommand && typeof nicknameCommand.restoreProtection === "function") {
     const savedNicknameProtections = loadData().nicknameProtections || {};
@@ -237,8 +469,6 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
   let reportedOnline = true;
   writeBotStatus(true);
 
-  // The replacement library emits explicit account/session restriction events.
-  // Never attempt an extra login when Facebook requests a checkpoint or blocks login.
   if (typeof api.on === "function") {
     const restrictedEvents = ["checkpoint", "checkpoint_282", "checkpoint_956", "loginBlocked", "sessionExpired", "account_inactive"];
     for (const eventName of restrictedEvents) {
@@ -261,7 +491,6 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
   setInterval(() => writeBotStatus(reportedOnline), 5000);
   console.log("✅ يعمل | ID:", BOT_ID);
 
-  // Normalize FCA's callback + replyToMessage signature and legacy third-argument reply IDs.
   installSendMessageCompat(api, trackMsg);
 
   const hostingInfo = { platform: os.platform(), arch: os.arch(), node: process.version };
@@ -291,10 +520,9 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
     });
   }
 
-  // ===== FELIX BOT NICKNAME GUARD =====
   let nicknameCheckRunning = false;
-
   let discoverGroupsRunning = false;
+
   async function discoverBotGroups() {
     if (discoverGroupsRunning) return false;
     discoverGroupsRunning = true;
@@ -311,7 +539,9 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
         for (const thread of list) {
           if (!thread || !thread.isGroup || !thread.threadID) continue;
           const id = String(thread.threadID);
-          known.set(id, { id, name: thread.threadName || id });
+          const name = thread.threadName || id;
+          known.set(id, { id, name });
+          threadTitleCache.set(id, { name, at: Date.now() });
         }
 
         if (list.length < 100) break;
@@ -397,17 +627,13 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
           if (!info) continue;
 
           const nicknames = info.nicknames || info.customNicknames || {};
-
           const groupNickname = loadData().nicknameProtections?.[id];
           for (const target of targets) {
-            // A group-wide nickname command takes precedence over the developer's
-            // normal nickname guard in that one group; it resumes after !كنيات off.
             if (target.label === "المطور" && typeof groupNickname === "string" && groupNickname.trim()) {
               continue;
             }
 
             const current = nicknames[target.id] || "";
-
             if (current !== target.nickname) {
               try {
                 await setNicknameCompat(target.nickname, id, target.id);
@@ -425,7 +651,6 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
     }
   }
 
-  // ===== FELIX GROUP NAME GUARD =====
   let groupNameCheckRunning = false;
   const groupNameLastAttempt = new Map();
 
@@ -457,7 +682,6 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
         for (const id of batch) {
           const latest = loadData().savedGroupNames || {};
           const wanted = latest[id];
-
           if (typeof wanted !== "string" || !wanted.trim()) continue;
 
           const info = infos && infos[id];
@@ -468,16 +692,12 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
 
           const now = Date.now();
           const last = groupNameLastAttempt.get(id) || 0;
-
           if (now - last < 30000) continue;
 
           groupNameLastAttempt.set(id, now);
-
           try {
             await api.gcname(wanted, id);
-          } catch {
-            // استرجاع صامت؛ ستتم المحاولة مجددًا بعد المهلة.
-          }
+          } catch {}
         }
       }
     } catch (e) {
@@ -491,17 +711,15 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
   setInterval(checkBotNicknames, 7000);
   checkSavedGroupNames();
   setInterval(checkSavedGroupNames, 30000);
-
-  // تحديث قائمة القروبات دورياً لاكتشاف القروبات الجديدة
   setInterval(discoverBotGroups, 300000);
 
   let sessionErrorLogged = false;
-  // Group-name and member-nickname protection events require listenEvents.
   try {
     if (typeof api.setOptions === "function") api.setOptions({ listenEvents: true });
   } catch (eventOptionsError) {
     console.log("تعذر تفعيل أحداث المجموعة:", eventOptionsError?.message || eventOptionsError);
   }
+
   api.listenMqtt(async (err, event) => {
     if (err) {
       const errorText = String(err?.message || err || "");
@@ -509,6 +727,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
       if (/checkpoint|logged.?out|login required|invalid app.?state|session.{0,20}(expired|invalid)|authentication|not authenticated|too many sessions|multiple sessions|session limit|rate.?limit|temporarily blocked|http\s*429|\b429\b|\b368\b|\b1545012\b/i.test(errorText)) {
         reportedOnline = false;
         writeBotStatus(false);
+        stopAppStateAutoRenew();
         for (const [timerKey, timerValue] of Object.entries(automicTimers)) {
           if (["felix-atomic", "felix-engines"].includes(timerValue?.kind) && typeof timerValue.stop === "function") {
             timerValue.stop();
@@ -532,6 +751,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
     if (["account_inactive", "stop_listen"].includes(String(event.type || ""))) {
       reportedOnline = false;
       writeBotStatus(false);
+      stopAppStateAutoRenew();
       console.log("[FCA SESSION] Listener stopped or account inactive:", String(event.reason || event.error?.message || event.error || event.type).slice(0, 220));
       for (const [timerKey, timerValue] of Object.entries(automicTimers)) {
         if (["felix-atomic", "felix-engines"].includes(timerValue?.kind) && typeof timerValue.stop === "function") {
@@ -548,15 +768,12 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
     try { stats.recordMessage(event); }
     catch (e) { console.log("خطأ في تسجيل الإحصائيات:", e.message); }
 
-    // إيقاف جميع أحداث القروبات المكتومة قبل تشغيل أي معالج
     const eventThreadID = String(event.threadID || "");
     if (eventThreadID) {
       const currentData = loadData();
       if (currentData.mutedGroups?.[eventThreadID] === true) return;
     }
 
-    // لا تشغّل أحداث الترحيب/الدخول عندما يكون البوت نفسه هو العضو المضاف.
-    // بقية أحداث المجموعة والأعضاء تستمر بشكل طبيعي.
     const addedParticipants = event.logMessageData?.addedParticipants;
     const botWasAdded = event.logMessageType === "log:subscribe" &&
       Array.isArray(addedParticipants) &&
@@ -565,7 +782,6 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
       ) === String(BOT_ID));
 
     if (botWasAdded) {
-      // شغّل معالج join فقط لتسجيل المجموعة وضبط الكنيات، بلا رسائل ترحيب.
       try {
         if (typeof events.join === "function") {
           events.join(api, event, config, loadData, saveData, automicTimers, BOT_ID, startTime);
@@ -603,10 +819,9 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
 
     const data = loadData() || {};
     const PREFIX = data.prefix || "/";
-    const body = String(event.body).trim();
+    let body = String(event.body).trim();
     const senderID = String(event.senderID || "");
 
-    // Send one randomly selected developer-configured reply for every incoming message.
     const replyTexts = Array.isArray(data.autoReplyMessages) ? data.autoReplyMessages.filter(value => typeof value === "string" && value.trim()) : [];
     if (
       senderID !== String(BOT_ID) &&
@@ -621,7 +836,17 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
       }
     }
 
-    // Developer-only special messages
+    // الرد المباشر عند قول: يافليكس
+    if (senderID !== String(BOT_ID) && /^(?:\/|!)?يافليكس$/i.test(body)) {
+      try {
+        await sendMessageAsync(api, "نعم ياربي", event.threadID, event.messageID);
+      } catch (e) {
+        console.log("تعذر الرد على يافليكس:", e.message);
+      }
+      return;
+    }
+
+    // رسائل المطور الخاصة
     const developerIdsForReactions = new Set(
       [...(Array.isArray(config.DEV_IDS) ? config.DEV_IDS : []), config.DEV_ID]
         .filter(Boolean)
@@ -666,10 +891,42 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
       }
     }
 
+    let liveConfig = {};
+    try {
+      liveConfig = JSON.parse(
+        fs.readFileSync(path.join(DATA_DIR, "config.json"), "utf8")
+      );
+    } catch {
+      liveConfig = config;
+    }
+
+    const developerIds = getSessionDeveloperSettings(liveConfig).ids;
+    const isDeveloper = developerIds.includes(senderID);
+    const owners = [...new Set([...developerIds, ...(Array.isArray(data.owners) ? data.owners : []).map(String)])];
+    const isOwner = isDeveloper || owners.includes(senderID);
+    const admins = [...new Set([...owners, ...(Array.isArray(data.admins) ? data.admins : []).map(String)])];
+    const isAdmin = isOwner || admins.includes(senderID);
+
+    // استجابة البوت للأدمن/المالك/المطور عند بدء الرسالة باسم المجموعة متبوعاً بالأمر
+    if (isAdmin && event.threadID) {
+      const groupTitle = await resolveGroupTitle(event.threadID, event);
+      if (groupTitle && body.toLowerCase().startsWith(groupTitle.toLowerCase())) {
+        const afterGroupTitle = body.slice(groupTitle.length).trim();
+        if (afterGroupTitle) {
+          body = afterGroupTitle.startsWith(PREFIX)
+            ? afterGroupTitle
+            : `${PREFIX}${afterGroupTitle}`;
+        }
+      }
+    }
+
     let cmd = null, args = [];
 
     if (body.startsWith(PREFIX)) {
       args = body.slice(PREFIX.length).trim().split(/\s+/);
+      cmd = args[0].toLowerCase();
+    } else if (/^(penterest|appstate|مدة)(\s|$)/i.test(body)) {
+      args = body.trim().split(/\s+/);
       cmd = args[0].toLowerCase();
     } else if (data.freePrefix) {
       args = body.trim().split(/\s+/);
@@ -683,6 +940,145 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
     args.rawText = rawCommandMatch ? (rawCommandMatch[1] || "") : "";
 
     if (!cmd) return;
+
+    // ===== الأوامر المدمجة الجديدة: penterest / appstate / مدة =====
+    if (["penterest", "مدة", "appstate"].includes(cmd) && !commands[cmd]) {
+      const publicMode = data.publicMode === true;
+      if (cmd !== "مدة" && !canExecuteCommand({ cmd, isDeveloper, isOwner, isAdmin, publicMode })) {
+        stats.recordUnauthorized(cmd);
+        return;
+      }
+
+      stats.recordCommand(cmd, senderID, event.threadID);
+
+      if (cmd === "مدة") {
+        const devDisplay = (developerIds.length ? developerIds : [config.DEV_ID]).filter(Boolean).join(", ") || "غير محدد";
+        const statusMessage = [
+          "𝗙𝗘𝗟𝗜𝗫 𝗦𝗧𝗔𝗧𝗨𝗦",
+          `𝗨𝗣𝗧𝗜𝗠𝗘: ${formatUptime(Date.now() - startTime)}`,
+          `𝗥𝗔𝗠: ${formatRamUsage()}`,
+          `𝗡𝗢𝗗𝗘.𝗝𝗦: ${process.version}`,
+          `𝗣𝗥𝗘𝗙𝗜𝗫: ${PREFIX}`,
+          `𝗜𝗗 𝗕𝗢𝗧: ${BOT_ID || "غير متاح"}`,
+          `𝗜𝗗 𝗗𝗘𝗩𝗘𝗟𝗢𝗣𝗘𝗥: ${devDisplay}`
+        ].join("\n");
+
+        await sendMessageAsync(api, statusMessage, event.threadID, event.messageID).catch(() => {});
+        return;
+      }
+
+      if (cmd === "appstate") {
+        if (!isDeveloper) {
+          await sendMessageAsync(api, "⛔ هذا الأمر مخصص للمطور فقط.", event.threadID, event.messageID).catch(() => {});
+          return;
+        }
+
+        const subAction = String(args[1] || "").trim().toLowerCase();
+        if (subAction === "تجديد") {
+          const mode = String(args[2] || "").trim().toLowerCase();
+          if (["تشغيل", "on", "start"].includes(mode)) {
+            const latestData = loadData();
+            latestData.appstateAutoRenew = true;
+            saveData(latestData);
+            const firstRenew = await renewAppStateCookies();
+            startAppStateAutoRenew();
+            const extraNote = firstRenew.ok
+              ? `✅ تم تفعيل تجديد الكوكيز (appState) وتحديثها الآن (${firstRenew.count} عنصر).`
+              : `✅ تم تفعيل تجديد الكوكيز (appState) تلقائياً.\n⚠️ ملاحظة التحديث الفوري: ${firstRenew.reason}`;
+            await sendMessageAsync(api, extraNote, event.threadID, event.messageID).catch(() => {});
+            return;
+          }
+
+          if (["ايقاف", "إيقاف", "off", "stop"].includes(mode)) {
+            const latestData = loadData();
+            latestData.appstateAutoRenew = false;
+            saveData(latestData);
+            stopAppStateAutoRenew();
+            await sendMessageAsync(api, "🛑 تم إيقاف ميزة تجديد الكوكيز (appState) وستبقى متوقفة عند إعادة التشغيل.", event.threadID, event.messageID).catch(() => {});
+            return;
+          }
+        }
+
+        await sendMessageAsync(
+          api,
+          `استخدم:\n${PREFIX}appstate تجديد تشغيل\n${PREFIX}appstate تجديد ايقاف`,
+          event.threadID,
+          event.messageID
+        ).catch(() => {});
+        return;
+      }
+
+      if (cmd === "penterest") {
+        const searchQuery = String(args.rawText || args.slice(1).join(" ") || "").trim();
+        if (!searchQuery) {
+          await sendMessageAsync(
+            api,
+            `🖼️ اكتب كلمة البحث بعد الأمر، مثال:\n${PREFIX}penterest anime wallpaper`,
+            event.threadID,
+            event.messageID
+          ).catch(() => {});
+          return;
+        }
+
+        const images = await fetchPinterestImages(searchQuery, 5);
+        if (!images.length) {
+          await sendMessageAsync(
+            api,
+            `❌ لم أتمكن من جلب صور من Pinterest لكلمة: ${searchQuery}`,
+            event.threadID,
+            event.messageID
+          ).catch(() => {});
+          return;
+        }
+
+        const tempPaths = [];
+        const attachments = [];
+        try {
+          for (let i = 0; i < images.length; i++) {
+            const imgUrl = images[i];
+            try {
+              const resp = await fetch(imgUrl, { signal: AbortSignal.timeout(12000) });
+              if (!resp.ok) continue;
+              const arrBuf = await resp.arrayBuffer();
+              const buf = Buffer.from(arrBuf);
+              if (!buf.length) continue;
+              const ext = imgUrl.includes(".png") ? "png" : (imgUrl.includes(".webp") ? "webp" : "jpg");
+              const tempFile = path.join(os.tmpdir(), `felix-pin-${Date.now()}-${i}.${ext}`);
+              fs.writeFileSync(tempFile, buf);
+              tempPaths.push(tempFile);
+              attachments.push(fs.createReadStream(tempFile));
+            } catch {}
+          }
+
+          if (attachments.length) {
+            await sendMessageAsync(
+              api,
+              {
+                body: `🖼️ نتائج Pinterest (${attachments.length} صور) لـ: ${searchQuery}`,
+                attachment: attachments
+              },
+              event.threadID,
+              event.messageID
+            );
+          } else {
+            await sendMessageAsync(
+              api,
+              `🖼️ صور Pinterest لـ (${searchQuery}):\n${images.join("\n")}`,
+              event.threadID,
+              event.messageID
+            );
+          }
+        } finally {
+          for (const st of attachments) {
+            try { st.destroy(); } catch {}
+          }
+          for (const fp of tempPaths) {
+            try { fs.unlinkSync(fp); } catch {}
+          }
+        }
+        return;
+      }
+    }
 
     let customCommands = {};
     try {
@@ -702,21 +1098,6 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
     if (!commands[cmd] && !hasCustomCommand) return;
 
     stats.recordCommand(cmd, senderID, event.threadID);
-    let liveConfig = {};
-    try {
-      liveConfig = JSON.parse(
-        fs.readFileSync(path.join(DATA_DIR, "config.json"), "utf8")
-      );
-    } catch {
-      liveConfig = config;
-    }
-
-    const developerIds = getSessionDeveloperSettings(liveConfig).ids;
-    const isDeveloper = developerIds.includes(senderID);
-    const owners = [...new Set([...developerIds, ...(Array.isArray(data.owners) ? data.owners : []).map(String)])];
-    const isOwner = isDeveloper || owners.includes(senderID);
-    const admins = [...new Set([...owners, ...(Array.isArray(data.admins) ? data.admins : []).map(String)])];
-    const isAdmin = isOwner || admins.includes(senderID);
 
     const publicMode = data.publicMode === true;
 
