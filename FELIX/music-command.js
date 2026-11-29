@@ -2,19 +2,63 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
-const os = require("node:os");
 const { spawn } = require("node:child_process");
 
 const MAX_DURATION_SECONDS = 8 * 60;
 const MAX_FILE_BYTES = 19 * 1024 * 1024;
 const PROCESS_TIMEOUT_MS = 120000;
 
+function getFelixDir() {
+  return __dirname;
+}
+
+function getRootDir() {
+  return path.resolve(getFelixDir(), "..");
+}
+
 function getDataDir() {
-  return path.resolve(process.env.FELIX_DATA_DIR || path.resolve(__dirname, ".."));
+  return path.resolve(process.env.FELIX_DATA_DIR || getRootDir());
 }
 
 function getYtDlpPath() {
   return String(process.env.YTDLP_PATH || "yt-dlp").trim() || "yt-dlp";
+}
+
+function resolveCookiesFile() {
+  const candidates = [
+    process.env.YTDLP_COOKIES_FILE,
+    process.env.COOKIES_FILE,
+    path.join(getDataDir(), "cookies.txt"),
+    path.join(getFelixDir(), "cookies.txt"),
+    path.join(getRootDir(), "cookies.txt")
+  ]
+    .map(p => String(p || "").trim())
+    .filter(Boolean);
+
+  for (const candidate of candidates) {
+    try {
+      const resolved = path.resolve(candidate);
+      if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+        return resolved;
+      }
+    } catch {}
+  }
+
+  return "";
+}
+
+function sanitizeYtDlpError(rawError, code) {
+  const text = String(rawError || "").trim();
+  if (/sign in to confirm you.?re not a bot/i.test(text)) {
+    return "يوتيوب يطلب تأكيد الحساب على عنوان السيرفر (أضف ملف cookies.txt لتجاوز الحظر).";
+  }
+  if (/http error 429|too many requests/i.test(text)) {
+    return "تم تجاوز حد الطلبات مؤقتاً على يوتيوب، حاول لاحقاً.";
+  }
+  if (/video unavailable|private video|this video is not available/i.test(text)) {
+    return "هذا المقطع غير متاح أو خاص على يوتيوب.";
+  }
+  return text.slice(-300) || `yt-dlp انتهى بالرمز ${code}.`;
 }
 
 function sendMessage(api, payload, threadID, replyToMessageID) {
@@ -52,6 +96,9 @@ function tryUnsend(api, messageID) {
 function runYtDlp(url, outputTemplate, options = {}) {
   const binary = options.binary || getYtDlpPath();
   const timeoutMs = Number(options.timeoutMs) || PROCESS_TIMEOUT_MS;
+  const cookiesFile = options.cookiesFile !== undefined ? options.cookiesFile : resolveCookiesFile();
+  const proxyUrl = String(options.proxy || process.env.YTDLP_PROXY || "").trim();
+
   const args = [
     url,
     "--no-playlist",
@@ -61,13 +108,21 @@ function runYtDlp(url, outputTemplate, options = {}) {
     "--extract-audio",
     "--audio-format", "mp3",
     "--audio-quality", "5",
-    "--format", "bestaudio/best",
+    "--format", "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
     "--output", outputTemplate,
     "--socket-timeout", "25",
     "--retries", "2",
     "--fragment-retries", "2",
     "--max-filesize", `${Math.floor(MAX_FILE_BYTES / 1024 / 1024)}M`
   ];
+
+  if (cookiesFile) {
+    args.push("--cookies", cookiesFile);
+  }
+
+  if (proxyUrl) {
+    args.push("--proxy", proxyUrl);
+  }
 
   return new Promise((resolve, reject) => {
     let child;
@@ -77,6 +132,7 @@ function runYtDlp(url, outputTemplate, options = {}) {
       reject(error);
       return;
     }
+
     let stderr = "";
     let settled = false;
     const finish = (error) => {
@@ -85,17 +141,20 @@ function runYtDlp(url, outputTemplate, options = {}) {
       clearTimeout(timer);
       error ? reject(error) : resolve();
     };
+
     const timer = setTimeout(() => {
       try { child.kill("SIGKILL"); } catch {}
       finish(new Error("تجاوز تنزيل الصوت الحد الزمني."));
     }, timeoutMs);
+
     child.stderr.on("data", chunk => {
       if (stderr.length < 10000) stderr += chunk.toString();
     });
+
     child.once("error", error => finish(new Error(`لم أجد yt-dlp على الخادم: ${error.message}`)));
     child.once("close", code => {
       if (code === 0) finish();
-      else finish(new Error(stderr.trim().slice(-700) || `yt-dlp انتهى بالرمز ${code}.`));
+      else finish(new Error(sanitizeYtDlpError(stderr, code)));
     });
   });
 }
@@ -162,7 +221,7 @@ async function musicCommand(api, event, args) {
     const stream = fs.createReadStream(outputFile);
     try {
       await sendMessage(api, {
-        body: `🎵 ${title}\n🎤 ${channel}\n⏱️ ${duration}\n\nFELIX MUSIC` ,
+        body: `🎵 ${title}\n🎤 ${channel}\n⏱️ ${duration}\n\nFELIX MUSIC`,
         attachment: [stream]
       }, threadID, messageID);
     } finally {
@@ -195,5 +254,5 @@ async function musicCommand(api, event, args) {
 }
 
 musicCommand.aliases = ["اغنية", "أغنية", "song", "music"];
-musicCommand._test = { sendMessage, runYtDlp, getDataDir, getYtDlpPath, MAX_DURATION_SECONDS, MAX_FILE_BYTES };
+musicCommand._test = { sendMessage, runYtDlp, getDataDir, getYtDlpPath, resolveCookiesFile, MAX_DURATION_SECONDS, MAX_FILE_BYTES };
 module.exports = musicCommand;
