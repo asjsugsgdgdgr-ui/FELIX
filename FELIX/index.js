@@ -882,8 +882,24 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
       }
     }
 
-    // الرد المباشر عند قول: يافليكس
-    if (senderID !== String(BOT_ID) && /^(?:\/|!)?يافليكس$/i.test(body)) {
+    let liveConfig = {};
+    try {
+      liveConfig = JSON.parse(
+        fs.readFileSync(path.join(DATA_DIR, "config.json"), "utf8")
+      );
+    } catch {
+      liveConfig = config;
+    }
+
+    const developerIds = getSessionDeveloperSettings(liveConfig).ids;
+    const isDeveloper = developerIds.includes(senderID);
+    const owners = [...new Set([...developerIds, ...(Array.isArray(data.owners) ? data.owners : []).map(String)])];
+    const isOwner = isDeveloper || owners.includes(senderID);
+    const admins = [...new Set([...owners, ...(Array.isArray(data.admins) ? data.admins : []).map(String)])];
+    const isAdmin = isOwner || admins.includes(senderID);
+
+    // الرد عند قول: يافليكس (مقتصر على المطور والمالك والأدمن المضافين عبر addadminbot)
+    if (senderID !== String(BOT_ID) && isAdmin && /^(?:\/|!)?يافليكس$/i.test(body)) {
       try {
         await sendMessageAsync(api, "نعم ياربي", event.threadID, event.messageID);
       } catch (e) {
@@ -936,22 +952,6 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
         return;
       }
     }
-
-    let liveConfig = {};
-    try {
-      liveConfig = JSON.parse(
-        fs.readFileSync(path.join(DATA_DIR, "config.json"), "utf8")
-      );
-    } catch {
-      liveConfig = config;
-    }
-
-    const developerIds = getSessionDeveloperSettings(liveConfig).ids;
-    const isDeveloper = developerIds.includes(senderID);
-    const owners = [...new Set([...developerIds, ...(Array.isArray(data.owners) ? data.owners : []).map(String)])];
-    const isOwner = isDeveloper || owners.includes(senderID);
-    const admins = [...new Set([...owners, ...(Array.isArray(data.admins) ? data.admins : []).map(String)])];
-    const isAdmin = isOwner || admins.includes(senderID);
 
     // استجابة البوت للأدمن/المالك/المطور عند بدء الرسالة باسم المجموعة متبوعاً بالأمر
     if (isAdmin && event.threadID) {
@@ -1220,7 +1220,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
             name: "ترفيه",
             commands: [
               { cmd: "penterest", desc: "يبحث في بنترست ويرسل حتى 5 صور حسب الكلمة المطلوبة." },
-              { cmd: "يافليكس", desc: "رد فوري من البوت بعبارة (نعم ياربي)." }
+              { cmd: "يافليكس", desc: "رد فوري من البوت للأدمن والمطور بعبارة (نعم ياربي)." }
             ]
           },
           {
