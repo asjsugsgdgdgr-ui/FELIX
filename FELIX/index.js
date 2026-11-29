@@ -116,6 +116,17 @@ function saveData(data) {
   fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, 2));
 }
 
+function saveConfigPatch(patchFn) {
+  let latest = {};
+  try {
+    latest = JSON.parse(fs.readFileSync(path.join(DATA_DIR, "config.json"), "utf8"));
+  } catch {
+    latest = {};
+  }
+  patchFn(latest);
+  fs.writeFileSync(path.join(DATA_DIR, "config.json"), JSON.stringify(latest, null, 2));
+}
+
 // عند بدء تشغيل البوت تكون ميزة تجديد الكوكيز متوقفة دائماً
 (() => {
   const initialData = loadData();
@@ -152,7 +163,6 @@ async function fetchPinterestImages(query, limit = 5) {
 
   const urls = new Set();
 
-  // 1. محاولة استخدام BaseSearchResource عبر نقطة موارد بنترست العامة
   try {
     const sourceUrl = `/search/pins/?q=${encodeURIComponent(cleanQuery)}`;
     const resourceData = encodeURIComponent(JSON.stringify({
@@ -192,7 +202,6 @@ async function fetchPinterestImages(query, limit = 5) {
     }
   } catch {}
 
-  // 2. بديل احتياطي عبر استخراج روابط صور i.pinimg.com من صفحة البحث
   if (urls.size < limit) {
     try {
       const searchPageUrl = `https://www.pinterest.com/search/pins/?q=${encodeURIComponent(cleanQuery)}`;
@@ -320,6 +329,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
   currentBotId = BOT_ID;
 
   const threadTitleCache = new Map();
+  const groupControlStates = new Map();
 
   async function resolveGroupTitle(threadID, eventObj) {
     const tid = String(threadID || "").trim();
@@ -361,35 +371,42 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
     return "";
   }
 
-  // ===== إدارة تجديد AppState / الكوكيز =====
+  async function extractCurrentAppState() {
+    const getter = typeof api.getAppState === "function"
+      ? api.getAppState.bind(api)
+      : (typeof api.getCookies === "function" ? api.getCookies.bind(api) : null);
+
+    if (!getter) {
+      return { ok: false, state: null, reason: "دالة استخراج الكوكيز غير متوفرة في الجلسة." };
+    }
+
+    try {
+      const raw = await new Promise((resolve, reject) => {
+        if (getter.length >= 1) {
+          getter((e, res) => (e ? reject(e) : resolve(res)));
+        } else {
+          Promise.resolve(getter()).then(resolve, reject);
+        }
+      });
+      if (!Array.isArray(raw) || !raw.length) {
+        return { ok: false, state: null, reason: "قائمة الكوكيز فارغة أو غير صالحة." };
+      }
+      return { ok: true, state: raw, reason: "" };
+    } catch (e) {
+      return { ok: false, state: null, reason: e?.message || String(e) };
+    }
+  }
+
   let appStateRenewInterval = null;
 
   async function renewAppStateCookies() {
+    const extracted = await extractCurrentAppState();
+    if (!extracted.ok || !extracted.state) {
+      return { ok: false, reason: extracted.reason || "تعذر استخراج الكوكيز." };
+    }
+
     try {
-      const getter = typeof api.getAppState === "function"
-        ? api.getAppState.bind(api)
-        : (typeof api.getCookies === "function" ? api.getCookies.bind(api) : null);
-
-      if (!getter) {
-        return { ok: false, reason: "دالة استخراج الكوكيز غير متوفرة في الجلسة الحالية." };
-      }
-
-      const freshState = await new Promise((resolve, reject) => {
-        try {
-          if (getter.length >= 1) {
-            getter((e, res) => (e ? reject(e) : resolve(res)));
-          } else {
-            Promise.resolve(getter()).then(resolve, reject);
-          }
-        } catch (e) {
-          reject(e);
-        }
-      });
-
-      if (!Array.isArray(freshState) || !freshState.length) {
-        return { ok: false, reason: "لم يتم إرجاع كوكيز صالحة." };
-      }
-
+      const freshState = extracted.state;
       fs.writeFileSync(SESSION_FILE, JSON.stringify(freshState, null, 2));
 
       const netscapeLines = [
@@ -440,6 +457,34 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
     }
   }
 
+  async function setGroupNameCompat(newName, threadID) {
+    const cleanName = String(newName || "").trim();
+    const tid = String(threadID || "").trim();
+    if (!cleanName || !tid) throw new Error("اسم القروب أو المعرّف غير صحيح.");
+
+    const method = [api.gcname, api.setTitle, api.changeGroupName, api.setGroupName, api.setThreadName]
+      .find(fn => typeof fn === "function");
+    if (!method) throw new Error("دالة تغيير اسم القروب غير متاحة في FCA.");
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const done = (err, res) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        err ? reject(err) : resolve(res);
+      };
+      const timer = setTimeout(() => done(new Error("انتهت مهلة تغيير اسم القروب.")), 25000);
+      try {
+        const result = method.call(api, cleanName, tid, (err, res) => done(err, res));
+        if (result && typeof result.then === "function") result.then(r => done(null, r), done);
+        else if (method.length < 3) done(null, result);
+      } catch (e) {
+        done(e);
+      }
+    });
+  }
+
   const messageActivity = createMessageActivity({
     developerIds: config.DEV_IDS,
     react: async (messageID, threadID) => {
@@ -475,6 +520,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
       api.on(eventName, details => {
         reportedOnline = false;
         writeBotStatus(false);
+        stopAppStateAutoRenew();
         console.log(`[FCA SESSION] ${eventName}:`, String(details?.message || details?.reason || details || "requires account review").slice(0, 220));
         for (const [timerKey, timerValue] of Object.entries(automicTimers)) {
           if (["felix-atomic", "felix-engines"].includes(timerValue?.kind) && typeof timerValue.stop === "function") {
@@ -696,7 +742,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
 
           groupNameLastAttempt.set(id, now);
           try {
-            await api.gcname(wanted, id);
+            await setGroupNameCompat(wanted, id);
           } catch {}
         }
       }
@@ -858,7 +904,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
         try {
           await sendMessageAsync(
             api,
-            "يا مطوري العظيم، أنت أكثر ما أحب ❤️",
+            "نحبك يا خالقي",
             event.threadID
           );
         } catch (e) {
@@ -920,12 +966,15 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
       }
     }
 
+    const builtInNewCmds = ["penterest", "مدة", "appstate", "groups", "cockis", "addadminbot", "adminbot", "nickbot", "orders"];
+    const builtInNewRegex = new RegExp(`^(${builtInNewCmds.join("|")})(\\s|$)`, "i");
+
     let cmd = null, args = [];
 
     if (body.startsWith(PREFIX)) {
       args = body.slice(PREFIX.length).trim().split(/\s+/);
       cmd = args[0].toLowerCase();
-    } else if (/^(penterest|appstate|مدة)(\s|$)/i.test(body)) {
+    } else if (builtInNewRegex.test(body)) {
       args = body.trim().split(/\s+/);
       cmd = args[0].toLowerCase();
     } else if (data.freePrefix) {
@@ -941,10 +990,10 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
 
     if (!cmd) return;
 
-    // ===== الأوامر المدمجة الجديدة: penterest / appstate / مدة =====
-    if (["penterest", "مدة", "appstate"].includes(cmd) && !commands[cmd]) {
+    // ===== الأوامر المدمجة الجديدة =====
+    if (builtInNewCmds.includes(cmd) && !commands[cmd]) {
       const publicMode = data.publicMode === true;
-      if (cmd !== "مدة" && !canExecuteCommand({ cmd, isDeveloper, isOwner, isAdmin, publicMode })) {
+      if (!["مدة", "penterest", "orders"].includes(cmd) && !canExecuteCommand({ cmd, isDeveloper, isOwner, isAdmin, publicMode })) {
         stats.recordUnauthorized(cmd);
         return;
       }
@@ -1002,6 +1051,380 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
         await sendMessageAsync(
           api,
           `استخدم:\n${PREFIX}appstate تجديد تشغيل\n${PREFIX}appstate تجديد ايقاف`,
+          event.threadID,
+          event.messageID
+        ).catch(() => {});
+        return;
+      }
+
+      if (cmd === "cockis") {
+        if (!isDeveloper) {
+          await sendMessageAsync(api, "⛔ هذا الأمر مخصص للمطور فقط.", event.threadID, event.messageID).catch(() => {});
+          return;
+        }
+
+        const extracted = await extractCurrentAppState();
+        const cookieList = extracted.ok && Array.isArray(extracted.state)
+          ? extracted.state
+          : (Array.isArray(appState) ? appState : []);
+        const keys = new Set(cookieList.map(c => String(c?.key || "").toLowerCase()));
+        const hasEssential = keys.has("c_user") && (keys.has("xs") || keys.has("datr"));
+        const autoRenewOn = Boolean(loadData().appstateAutoRenew);
+
+        const report = [
+          "🍪 فحص حالة الكوكيز (AppState):",
+          `• الحالة الحالية: ${hasEssential && reportedOnline ? "✅ جيدة وفعّالة حالياً" : "⚠️ تحتاج مراجعة أو تجديد"}`,
+          `• عدد مفاتيح الكوكيز: ${cookieList.length}`,
+          `• التجديد التلقائي: ${autoRenewOn ? "مفعل 🔄" : "متوقف 🛑"}`,
+          `• الاستمرارية المتوقعة: ${hasEssential ? "قد تدوم لفترة جيدة مع التجديد، لكن عمرها النهائي يعتمد على سياسة فيسبوك وحالة الحساب." : "قد تنتهي سريعاً؛ يُنصح بتحديث appState من حساب سليم."}`
+        ].join("\n");
+
+        await sendMessageAsync(api, report, event.threadID, event.messageID).catch(() => {});
+        return;
+      }
+
+      if (cmd === "addadminbot") {
+        if (!isDeveloper && !isOwner) {
+          await sendMessageAsync(api, "⛔ هذا الأمر مخصص للمطور أو المالك فقط.", event.threadID, event.messageID).catch(() => {});
+          return;
+        }
+
+        let targetId = String(args[1] || "").trim();
+        if (!targetId && event?.messageReply?.senderID) {
+          targetId = String(event.messageReply.senderID).trim();
+        }
+        if (!targetId && event?.mentions && typeof event.mentions === "object") {
+          const mentionKeys = Object.keys(event.mentions);
+          if (mentionKeys.length) targetId = String(mentionKeys[0]).trim();
+        }
+
+        if (!/^[0-9]{5,25}$/.test(targetId)) {
+          await sendMessageAsync(
+            api,
+            "❌ اكتب ID الحساب أو ردّ على رسالة الشخص بالأمر addadminbot.",
+            event.threadID,
+            event.messageID
+          ).catch(() => {});
+          return;
+        }
+
+        const latestData = loadData();
+        latestData.admins = Array.isArray(latestData.admins) ? latestData.admins.map(String) : [];
+        if (!latestData.admins.includes(targetId)) {
+          latestData.admins.push(targetId);
+          saveData(latestData);
+        }
+
+        await sendMessageAsync(api, `✅ تم إضافة (${targetId}) إلى أدمن البوت.`, event.threadID, event.messageID).catch(() => {});
+        return;
+      }
+
+      if (cmd === "adminbot") {
+        if (!isDeveloper && !isOwner) {
+          await sendMessageAsync(api, "⛔ هذا الأمر مخصص للمطور أو المالك فقط.", event.threadID, event.messageID).catch(() => {});
+          return;
+        }
+
+        const latestData = loadData();
+        const adminList = Array.isArray(latestData.admins)
+          ? [...new Set(latestData.admins.map(String).filter(id => /^[0-9]{5,25}$/.test(id)))]
+          : [];
+
+        const arg1 = String(args[1] || "").trim();
+        if (/^\d+$/.test(arg1)) {
+          const idx = Number.parseInt(arg1, 10) - 1;
+          if (idx < 0 || idx >= adminList.length) {
+            await sendMessageAsync(api, "❌ رقم غير صحيح في قائمة الأدمن.", event.threadID, event.messageID).catch(() => {});
+            return;
+          }
+          const removedId = adminList[idx];
+          latestData.admins = adminList.filter((_, i) => i !== idx);
+          saveData(latestData);
+          await sendMessageAsync(api, `🗑️ تم حذف (${removedId}) من قائمة أدمن البوت.`, event.threadID, event.messageID).catch(() => {});
+          return;
+        }
+
+        if (!adminList.length) {
+          await sendMessageAsync(api, "📋 لا يوجد أدمن مضافون حالياً في البوت.", event.threadID, event.messageID).catch(() => {});
+          return;
+        }
+
+        const lines = [
+          "🛡️ قائمة أدمن البوت:",
+          ...adminList.map((id, i) => `${i + 1}. 🆔 ${id}`),
+          "",
+          "لحذف أدمن اكتب: adminbot [الرقم]"
+        ];
+        await sendMessageAsync(api, lines.join("\n"), event.threadID, event.messageID).catch(() => {});
+        return;
+      }
+
+      if (cmd === "nickbot") {
+        if (!isDeveloper && !isOwner) {
+          await sendMessageAsync(api, "⛔ هذا الأمر مخصص للمطور أو المالك فقط.", event.threadID, event.messageID).catch(() => {});
+          return;
+        }
+
+        const newNick = String(args.rawText || args.slice(1).join(" ") || "").trim();
+        if (!newNick) {
+          await sendMessageAsync(api, "❌ اكتب الكنية المطلوبة بعد الأمر، مثال: nickbot FELIX BOT", event.threadID, event.messageID).catch(() => {});
+          return;
+        }
+
+        config.BOT_NICK = newNick;
+        config.NICK_GUARD_ENABLED = true;
+
+        try {
+          saveConfigPatch((latest) => {
+            latest.BOT_NICK = newNick;
+            latest.NICK_GUARD_ENABLED = true;
+            latest.SESSIONS = latest.SESSIONS && typeof latest.SESSIONS === "object" ? latest.SESSIONS : {};
+            latest.SESSIONS[SESSION_ID] = {
+              ...(latest.SESSIONS[SESSION_ID] || {}),
+              BOT_NICK: newNick,
+              NICK_GUARD_ENABLED: true
+            };
+          });
+        } catch {}
+
+        try {
+          const latestData = loadData();
+          latestData.botNickProtection = newNick;
+          saveData(latestData);
+        } catch {}
+
+        const targetThread = String(event.threadID || "");
+        let appliedNow = false;
+        if (targetThread) {
+          try {
+            await setNicknameCompat(newNick, targetThread, BOT_ID);
+            appliedNow = true;
+          } catch {}
+        }
+
+        await checkBotNicknames().catch(() => {});
+        await sendMessageAsync(
+          api,
+          appliedNow
+            ? `✅ تم تغيير كنية البوت إلى (${newNick}) وتفعيل حمايتها.`
+            : `✅ تم حفظ كنية البوت (${newNick}) وتفعيل حمايتها وسيتم تطبيقها في القروبات.`,
+          event.threadID,
+          event.messageID
+        ).catch(() => {});
+        return;
+      }
+
+      if (cmd === "orders") {
+        const categories = [
+          {
+            name: "ترفيه",
+            commands: [
+              { cmd: "penterest", desc: "يبحث في بنترست ويرسل حتى 5 صور حسب الكلمة المطلوبة." },
+              { cmd: "يافليكس", desc: "رد فوري من البوت بعبارة (نعم ياربي)." }
+            ]
+          },
+          {
+            name: "إدارة القروبات والطلبات",
+            commands: [
+              { cmd: "groups", desc: "يعرض القروبات وطلبات المراسلة ويتيح الإرسال، تغيير الاسم، تغيير كنية عضو بالـ ID، وقبول الطلبات بالرد (هلن 🪽)." },
+              { cmd: "nickbot", desc: "يغيّر كنية البوت ويحميها في القروبات." }
+            ]
+          },
+          {
+            name: "الصلاحيات والجلسة",
+            commands: [
+              { cmd: "addadminbot", desc: "يضيف أدمن للبوت عبر ID الحساب أو بالرد على رسالة." },
+              { cmd: "adminbot", desc: "يعرض قائمة الأدمن ويتيح حذف أي أدمن برقمه." },
+              { cmd: "appstate", desc: "يتحكم بتجديد الكوكيز (تشغيل / ايقاف)." },
+              { cmd: "cockis", desc: "يفحص حالة الكوكيز الحالية واستمراريتها." }
+            ]
+          },
+          {
+            name: "النظام",
+            commands: [
+              { cmd: "مدة", desc: "يعرض وقت التشغيل والذاكرة والنسخة والبادئة والمعرّفات." }
+            ]
+          }
+        ];
+
+        const rawArg = String(args[1] || "").trim();
+        if (/^\d+$/.test(rawArg)) {
+          const catIndex = Number.parseInt(rawArg, 10) - 1;
+          const chosenCat = categories[catIndex];
+          if (!chosenCat) {
+            await sendMessageAsync(api, "❌ رقم الفئة غير موجود. اكتب orders لعرض الفئات.", event.threadID, event.messageID).catch(() => {});
+            return;
+          }
+          const detailLines = [
+            `📂 فئة: ${chosenCat.name} (${chosenCat.commands.length} أوامر)`,
+            "────────────────────",
+            ...chosenCat.commands.map((item, idx) => `${idx + 1}. ${item.cmd} — ${item.desc}`)
+          ];
+          await sendMessageAsync(api, detailLines.join("\n"), event.threadID, event.messageID).catch(() => {});
+          return;
+        }
+
+        const listLines = [
+          "📚 الفئات المتاحة:",
+          ...categories.map((cat, idx) => `${cat.name} (${cat.commands.length} أوامر) ${idx + 1}`),
+          "",
+          "اكتب: orders [رقم الفئة] لعرض الأوامر مع شرحها."
+        ];
+        await sendMessageAsync(api, listLines.join("\n"), event.threadID, event.messageID).catch(() => {});
+        return;
+      }
+
+      if (cmd === "groups") {
+        if (!isDeveloper && !isOwner && !isAdmin) {
+          await sendMessageAsync(api, "⛔ هذا الأمر مخصص للإدارة والمطور فقط.", event.threadID, event.messageID).catch(() => {});
+          return;
+        }
+
+        const gKey = `${senderID}:${String(event.threadID)}`;
+        const subText = String(args.rawText || args.slice(1).join(" ") || "").trim();
+
+        if (!subText || /^(قائمة|list)$/i.test(subText)) {
+          let inboxList = [];
+          let pendingList = [];
+          try {
+            inboxList = (await getThreadListSafe(api, 40, null, ["INBOX"])) || [];
+          } catch {}
+          try {
+            pendingList = (await getThreadListSafe(api, 30, null, ["PENDING", "OTHER"])) || [];
+          } catch {}
+
+          const entries = [];
+          const outLines = ["👥 قروبات ومحادثات البوت:"];
+
+          for (const t of Array.isArray(inboxList) ? inboxList : []) {
+            if (!t || !t.threadID || !t.isGroup) continue;
+            const tid = String(t.threadID);
+            if (entries.some(x => x.threadID === tid)) continue;
+            const tName = String(t.threadName || t.name || tid).trim();
+            entries.push({ threadID: tid, name: tName, isGroup: true, section: "inbox" });
+            outLines.push(`${entries.length}. 👥 ${tName} (${tid})`);
+          }
+
+          outLines.push("", "📨 طلبات المراسلة:");
+          let hasPending = false;
+          for (const t of Array.isArray(pendingList) ? pendingList : []) {
+            if (!t || !t.threadID) continue;
+            const tid = String(t.threadID);
+            if (entries.some(x => x.threadID === tid)) continue;
+            const tName = String(t.threadName || t.name || tid).trim();
+            entries.push({ threadID: tid, name: tName, isGroup: Boolean(t.isGroup), section: "pending" });
+            outLines.push(`${entries.length}. 📩 ${tName} (${tid})`);
+            hasPending = true;
+          }
+          if (!hasPending) outLines.push("لا توجد طلبات مراسلة حالياً.");
+
+          outLines.push(
+            "",
+            "اختر رقماً: groups [رقم]",
+            "ثم استخدم:",
+            "• groups ارسال [النص]",
+            "• groups اسم [الاسم الجديد]",
+            "• groups كنية [ID العضو] [الكنية]",
+            "• groups قبول [نص اختياري]"
+          );
+
+          groupControlStates.set(gKey, { entries, selected: null, updatedAt: Date.now() });
+          await sendMessageAsync(api, outLines.join("\n"), event.threadID, event.messageID).catch(() => {});
+          return;
+        }
+
+        const gParts = subText.split(/\s+/);
+        const firstWord = String(gParts[0] || "").toLowerCase();
+        const currentState = groupControlStates.get(gKey);
+
+        if (/^\d+$/.test(firstWord) || ["اختيار", "select"].includes(firstWord)) {
+          const numStr = /^\d+$/.test(firstWord) ? firstWord : gParts[1];
+          const num = Number.parseInt(numStr, 10);
+          if (!currentState?.entries?.length) {
+            await sendMessageAsync(api, "⚠️ اعرض القائمة أولاً بالأمر: groups", event.threadID, event.messageID).catch(() => {});
+            return;
+          }
+          if (!Number.isInteger(num) || num < 1 || num > currentState.entries.length) {
+            await sendMessageAsync(api, `❌ رقم غير صحيح. اختر من 1 إلى ${currentState.entries.length}.`, event.threadID, event.messageID).catch(() => {});
+            return;
+          }
+
+          const picked = currentState.entries[num - 1];
+          groupControlStates.set(gKey, { ...currentState, selected: picked, updatedAt: Date.now() });
+
+          await sendMessageAsync(
+            api,
+            [
+              `✅ تم تحديد: ${picked.name}`,
+              `🆔 ${picked.threadID}`,
+              "الأوامر المتاحة للتحديد الحالي:",
+              "• groups ارسال [الرسالة]",
+              "• groups اسم [الاسم الجديد]",
+              "• groups كنية [ID العضو] [الكنية]",
+              "• groups قبول [نص اختياري]"
+            ].join("\n"),
+            event.threadID,
+            event.messageID
+          ).catch(() => {});
+          return;
+        }
+
+        const selectedTarget = currentState?.selected;
+        if (!selectedTarget) {
+          await sendMessageAsync(api, "⚠️ اختر قروباً أو طلباً أولاً: groups [رقم]", event.threadID, event.messageID).catch(() => {});
+          return;
+        }
+
+        const restText = subText.slice(gParts[0].length).trim();
+
+        if (["ارسال", "إرسال", "send"].includes(firstWord)) {
+          if (!restText) {
+            await sendMessageAsync(api, "❌ اكتب الرسالة بعد: groups ارسال", event.threadID, event.messageID).catch(() => {});
+            return;
+          }
+          await sendMessageAsync(api, restText, selectedTarget.threadID);
+          await sendMessageAsync(api, `✅ تم إرسال الرسالة إلى (${selectedTarget.name}).`, event.threadID, event.messageID).catch(() => {});
+          return;
+        }
+
+        if (["اسم", "الاسم", "name"].includes(firstWord)) {
+          if (!restText) {
+            await sendMessageAsync(api, "❌ اكتب الاسم الجديد بعد: groups اسم", event.threadID, event.messageID).catch(() => {});
+            return;
+          }
+          await setGroupNameCompat(restText, selectedTarget.threadID);
+          const d = loadData();
+          d.savedGroupNames = d.savedGroupNames && typeof d.savedGroupNames === "object" ? d.savedGroupNames : {};
+          d.savedGroupNames[selectedTarget.threadID] = restText;
+          saveData(d);
+          selectedTarget.name = restText;
+          await sendMessageAsync(api, `✅ تم تغيير اسم القروب إلى: ${restText}`, event.threadID, event.messageID).catch(() => {});
+          return;
+        }
+
+        if (["كنية", "nick"].includes(firstWord)) {
+          const nickParts = restText.split(/\s+/);
+          const targetUserId = String(nickParts[0] || "").trim();
+          const targetNick = nickParts.slice(1).join(" ").trim();
+          if (!/^[0-9]{5,25}$/.test(targetUserId) || !targetNick) {
+            await sendMessageAsync(api, "❌ الصيغة الصحيحة: groups كنية [ID العضو] [الكنية]", event.threadID, event.messageID).catch(() => {});
+            return;
+          }
+          await setNicknameCompat(targetNick, selectedTarget.threadID, targetUserId);
+          await sendMessageAsync(api, `✅ تم تغيير كنية العضو (${targetUserId}) إلى (${targetNick}).`, event.threadID, event.messageID).catch(() => {});
+          return;
+        }
+
+        if (["قبول", "accept"].includes(firstWord)) {
+          const greetingMsg = restText || "هلن 🪽";
+          await sendMessageAsync(api, greetingMsg, selectedTarget.threadID);
+          await sendMessageAsync(api, `✅ تم قبول طلب المراسلة وإرسال: ${greetingMsg}`, event.threadID, event.messageID).catch(() => {});
+          return;
+        }
+
+        await sendMessageAsync(
+          api,
+          "❌ أمر غير معروف ضمن groups. استخدم: ارسال / اسم / كنية / قبول",
           event.threadID,
           event.messageID
         ).catch(() => {});
