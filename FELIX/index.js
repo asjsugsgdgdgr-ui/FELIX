@@ -1721,25 +1721,60 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
           return;
         }
 
-        let candidateId = sub;
+                let candidateId = sub;
         if (!candidateId && event?.messageReply?.senderID) {
           candidateId = String(event.messageReply.senderID).trim();
         }
+
+        // حذف مباشر إذا كتب رقم الترتيب في القائمة (مثل: addlock 1)
+        if (/^\d+$/.test(candidateId) && candidateId.length <= 3) {
+          const d = loadData();
+          const current = Array.isArray(d.addLockIds) ? d.addLockIds : [];
+          const idx = Number.parseInt(candidateId, 10) - 1;
+          if (idx >= 0 && idx < current.length) {
+            const removedId = current[idx];
+            const nextIds = current.filter((_, i) => i !== idx);
+            d.addLockIds = nextIds;
+            saveData(d);
+            await sendMessageAsync(
+              api,
+              `🗑️ تم حذف الآيدي (${removedId}) من قائمة الإضافة (المتبقي: ${nextIds.length}).`,
+              tid,
+              event.messageID
+            ).catch(() => {});
+            return;
+          }
+        }
+
         if (/^[0-9]{5,25}$/.test(candidateId)) {
           const d = loadData();
-          const current = getSavedLockIds();
+          const current = Array.isArray(d.addLockIds)
+            ? [...new Set(d.addLockIds.map(x => String(x || "").trim()).filter(id => /^[0-9]{5,25}$/.test(id)))]
+            : [];
+
+          // إذا كان الآيدي محفوظاً مسبقاً يحذفه مباشرة
           if (current.includes(candidateId)) {
-            await sendMessageAsync(api, `ℹ️ الآيدي (${candidateId}) محفوظ مسبقاً.`, tid, event.messageID).catch(() => {});
+            const nextIds = current.filter(id => id !== candidateId);
+            d.addLockIds = nextIds;
+            saveData(d);
+            await sendMessageAsync(
+              api,
+              `🗑️ تم حذف الآيدي (${candidateId}) من قائمة الإضافة (المتبقي: ${nextIds.length}).`,
+              tid,
+              event.messageID
+            ).catch(() => {});
             return;
           }
-          if (current.length >= 15) {
-            await sendMessageAsync(api, "❌ تم الوصول للحد الأقصى (15 آيدي محفوظ).", tid, event.messageID).catch(() => {});
-            return;
-          }
+
           current.push(candidateId);
           d.addLockIds = current;
           saveData(d);
-          await sendMessageAsync(api, `✅ تم حفظ الآيدي (${candidateId}) في قائمة الإضافة (${current.length}/15).`, tid, event.messageID).catch(() => {});
+          await sendMessageAsync(
+            api,
+            `✅ تم حفظ الآيدي (${candidateId}) في قائمة الإضافة (الإجمالي: ${current.length}).`,
+            tid,
+            event.messageID
+          ).catch(() => {});
           return;
         }
 
