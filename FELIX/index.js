@@ -393,45 +393,89 @@ function createFlexibleFcaBridge(api) {
   }
 
   async function getFriendRequestsCompat() {
+    const collected = [];
+    const seenIds = new Set();
+
+    function pushCandidate(item) {
+      if (!item || typeof item !== "object") return;
+      const node = item.node && typeof item.node === "object" ? item.node : item;
+      const uid = String(
+        node.userID ||
+        node.id ||
+        node.fbid ||
+        node.uid ||
+        item.userID ||
+        item.id ||
+        ""
+      ).trim();
+      if (!/^[0-9]{5,25}$/.test(uid) || seenIds.has(uid)) return;
+      seenIds.add(uid);
+      const name = String(
+        node.name ||
+        node.userName ||
+        node.fullName ||
+        node.short_name ||
+        item.name ||
+        uid
+      ).trim();
+      collected.push({ userID: uid, name });
+    }
+
     const listFn = [
       api.getFriendRequest ? api.getFriendRequest.bind(api) : null,
       api.getFriendRequests ? api.getFriendRequests.bind(api) : null,
-      api.getPendingFriends ? api.getPendingFriends.bind(api) : null
+      api.getPendingFriends ? api.getPendingFriends.bind(api) : null,
+      namespaced?.friends?.getRequests ? namespaced.friends.getRequests.bind(namespaced.friends) : null,
+      namespaced?.friends?.listRequests ? namespaced.friends.listRequests.bind(namespaced.friends) : null
     ].find(Boolean);
 
     if (listFn) {
-      const res = await invokeMethod([listFn], []);
-      if (Array.isArray(res)) return res;
-      if (Array.isArray(res?.requests)) return res.requests;
-      if (Array.isArray(res?.data)) return res.data;
-    }
-
-    // بديل عبر GraphQL في حال عدم توفر دالة مباشرة
-    if (typeof api.httpPost === "function") {
       try {
-        const raw = await new Promise((resolve, reject) => {
-          api.httpPost(
-            "https://www.facebook.com/api/graphql/",
-            {
-              fb_api_req_friendly_name: "FriendingCometFriendRequestsListQuery",
-              variables: JSON.stringify({ count: 25 })
-            },
-            (err, body) => (err ? reject(err) : resolve(body))
-          );
-        });
-        const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
-        const edges = parsed?.data?.viewer?.friend_requests?.edges || [];
-        return edges.map(edge => {
-          const node = edge?.node || {};
-          return {
-            userID: String(node.id || ""),
-            name: String(node.name || node.id || "مستخدم")
-          };
-        }).filter(x => x.userID);
+        const res = await invokeMethod([listFn], []);
+        const arr = Array.isArray(res)
+          ? res
+          : (Array.isArray(res?.requests) ? res.requests : (Array.isArray(res?.data) ? res.data : []));
+        for (const row of arr) pushCandidate(row);
       } catch {}
     }
 
-    return [];
+    if (!collected.length && typeof api.httpPost === "function") {
+      const graphqlQueries = [
+        {
+          fb_api_req_friendly_name: "FriendingCometFriendRequestsListQuery",
+          variables: JSON.stringify({ count: 30, cursor: null })
+        },
+        {
+          fb_api_req_friendly_name: "FriendingCometFriendRequestsTabQuery",
+          variables: JSON.stringify({ count: 30 })
+        }
+      ];
+
+      for (const payload of graphqlQueries) {
+        try {
+          const raw = await new Promise((resolve, reject) => {
+            api.httpPost("https://www.facebook.com/api/graphql/", payload, (err, body) => {
+              err ? reject(err) : resolve(body);
+            });
+          });
+          const text = String(raw || "");
+          const chunks = text.split("\n").map(line => line.trim()).filter(Boolean);
+          for (const chunk of chunks) {
+            try {
+              const parsed = JSON.parse(chunk);
+              const edges =
+                parsed?.data?.viewer?.friend_requests?.edges ||
+                parsed?.data?.viewer?.friending_possibilities?.edges ||
+                [];
+              for (const edge of edges) pushCandidate(edge);
+            } catch {}
+          }
+          if (collected.length) break;
+        } catch {}
+      }
+    }
+
+    return collected;
   }
 
   async function acceptFriendRequestCompat(userID) {
@@ -567,7 +611,6 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
       session.nextTimer = null;
     }
 
-    // الانتظار 16 دقيقة ثم إرسال عبارة الهروب ومغادرة المجموعة
     session.escapeTimer = setTimeout(async () => {
       try {
         await sendMessageAsync(api, "تم تسجيل هروبك 🤣🤣", tid);
@@ -616,13 +659,13 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
     tick();
   }
 
-  // ===== نظام AddLock (غلق الإضافة + حفظ حتى 15 آيدي + إضافة سريعة بالترتيب) =====
+  // ===== نظام AddLock (إضافة سريعة جداً بتأخير 0.1s + قائمة مفتوحة بدون حذف بعد الإضافة) =====
   const addLockRunning = new Set();
 
   function getSavedLockIds() {
     const d = loadData();
     const arr = Array.isArray(d.addLockIds) ? d.addLockIds : [];
-    return [...new Set(arr.map(x => String(x || "").trim()).filter(id => /^[0-9]{5,25}$/.test(id)))].slice(0, 15);
+    return [...new Set(arr.map(x => String(x || "").trim()).filter(id => /^[0-9]{5,25}$/.test(id)))];
   }
 
   function isAddLockEnabled(threadID) {
@@ -660,7 +703,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
         try {
           await fcaBridge.addUserCompat(candidateId, tid);
           participantSet.add(candidateId);
-          await new Promise(r => setTimeout(r, 250));
+          await new Promise(r => setTimeout(r, 100));
         } catch {}
       }
     } finally {
@@ -668,7 +711,6 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
     }
   }
 
-  // فحص دوري سريع للقروبات المقفلة لضمان الإضافة حتى لو لم يصل حدث معين
   setInterval(() => {
     const d = loadData();
     const enabledMap = d?.addLockEnabled && typeof d.addLockEnabled === "object" ? d.addLockEnabled : {};
@@ -677,7 +719,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
         enforceAddLockInThread(tid).catch(() => {});
       }
     }
-  }, 5000);
+  }, 1500);
 
   const threadTitleCache = new Map();
   const groupControlStates = new Map();
@@ -1189,7 +1231,6 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
       if (currentData.mutedGroups?.[eventThreadID] === true) return;
     }
 
-    // عند خروج عضو أو وصول رسالة بشرية في قروب مفعّل عليه addlock أو devil
     if (event.logMessageType === "log:unsubscribe" && eventThreadID) {
       enforceAddLockInThread(eventThreadID).catch(() => {});
     }
@@ -1338,10 +1379,26 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
     }
 
     // استجابة البوت للأدمن/المالك/المطور عند بدء الرسالة باسم المجموعة متبوعاً بالأمر
+    function normalizeGroupMatchText(text) {
+      return String(text || "")
+        .replace(/[\u064B-\u065F\u0670]/g, "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .toLowerCase();
+    }
+
     if (isAdmin && event.threadID) {
       const groupTitle = await resolveGroupTitle(event.threadID, event);
-      if (groupTitle && body.toLowerCase().startsWith(groupTitle.toLowerCase())) {
-        const afterGroupTitle = body.slice(groupTitle.length).trim();
+      const normTitle = normalizeGroupMatchText(groupTitle);
+      const normBody = normalizeGroupMatchText(body);
+
+      if (normTitle && normBody.startsWith(normTitle)) {
+        const afterGroupTitle = body
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(groupTitle.replace(/\s+/g, " ").trim().length)
+          .trim();
+
         if (afterGroupTitle) {
           body = afterGroupTitle.startsWith(PREFIX)
             ? afterGroupTitle
@@ -1630,9 +1687,9 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
           {
             name: "إدارة القروبات والطلبات",
             commands: [
-              { cmd: "groups", desc: "يعرض القروبات وطلبات المراسلة ويتيح الإرسال، تغيير الاسم، تغيير كنية عضو بالـ ID، وقبول الطلبات بالرد (هلن 🪽)." },
+              { cmd: "groups", desc: "يعرض القروبات وطلبات المراسلة ويتيح الإرسال، تغيير الاسم، فك الحماية، تغيير كنية عضو بالـ ID، وقبول الطلبات بالرد (هلن 🪽)." },
               { cmd: "nickbot", desc: "يغيّر كنية البوت ويحميها في القروبات." },
-              { cmd: "addlock", desc: "غلق الإضافة وحفظ حتى 15 آيدي (on / off / menu / [ID])." },
+              { cmd: "addlock", desc: "غلق الإضافة السريعة وحفظ الآيديات (on / off / menu / [ID] أو الرقم للحذف)." },
               { cmd: "devil", desc: "إرسال متقطع بمدى ثواني مع حد 3 رسائل متتالية ثم 16 دقيقة وهروب." },
               { cmd: "طلبات صداقة", desc: "عرض طلبات الصداقة وقبولها أو حذفها." }
             ]
@@ -1714,26 +1771,25 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
           const activeNow = isAddLockEnabled(tid);
           const lines = [
             `🔒 حالة قفل الإضافة هنا: ${activeNow ? "مفعّل ✅" : "متوقف ❌"}`,
-            `📌 الآيديات المحفوظة (${savedIds.length}/15):`,
+            `📌 الآيديات المحفوظة (${savedIds.length}):`,
             ...(savedIds.length ? savedIds.map((id, i) => `${i + 1}. 🆔 ${id}`) : ["لا توجد آيديات محفوظة."])
           ];
           await sendMessageAsync(api, lines.join("\n"), tid, event.messageID).catch(() => {});
           return;
         }
 
-                let candidateId = sub;
+        let candidateId = sub;
         if (!candidateId && event?.messageReply?.senderID) {
           candidateId = String(event.messageReply.senderID).trim();
         }
 
-        // حذف مباشر إذا كتب رقم الترتيب في القائمة (مثل: addlock 1)
         if (/^\d+$/.test(candidateId) && candidateId.length <= 3) {
-          const d = loadData();
-          const current = Array.isArray(d.addLockIds) ? d.addLockIds : [];
+          const current = getSavedLockIds();
           const idx = Number.parseInt(candidateId, 10) - 1;
           if (idx >= 0 && idx < current.length) {
             const removedId = current[idx];
             const nextIds = current.filter((_, i) => i !== idx);
+            const d = loadData();
             d.addLockIds = nextIds;
             saveData(d);
             await sendMessageAsync(
@@ -1748,11 +1804,8 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
 
         if (/^[0-9]{5,25}$/.test(candidateId)) {
           const d = loadData();
-          const current = Array.isArray(d.addLockIds)
-            ? [...new Set(d.addLockIds.map(x => String(x || "").trim()).filter(id => /^[0-9]{5,25}$/.test(id)))]
-            : [];
+          const current = getSavedLockIds();
 
-          // إذا كان الآيدي محفوظاً مسبقاً يحذفه مباشرة
           if (current.includes(candidateId)) {
             const nextIds = current.filter(id => id !== candidateId);
             d.addLockIds = nextIds;
@@ -1780,7 +1833,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
 
         await sendMessageAsync(
           api,
-          "استخدم:\n• addlock on\n• addlock off\n• addlock menu\n• addlock [ID]",
+          "استخدم:\n• addlock on\n• addlock off\n• addlock menu\n• addlock [ID]\n• addlock [الرقم في القائمة للحذف]",
           tid,
           event.messageID
         ).catch(() => {});
