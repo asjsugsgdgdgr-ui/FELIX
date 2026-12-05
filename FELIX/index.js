@@ -9,6 +9,17 @@ const { canExecuteCommand } = require("./command-access");
 const { createMessageActivity } = require("./message-activity");
 const installSendMessageCompat = require("./send-message-compat");
 
+let recordIncomingActivityForAngel = () => {};
+try {
+  const cmdModPath = fs.existsSync(path.join(__dirname, "command-modules.js"))
+    ? "./command-modules"
+    : "../FELIX/command-modules";
+  const loadedCmdMod = require(cmdModPath);
+  if (typeof loadedCmdMod?.recordIncomingActivityForAngel === "function") {
+    recordIncomingActivityForAngel = loadedCmdMod.recordIncomingActivityForAngel;
+  }
+} catch {}
+
 const ROOT = path.resolve(__dirname, "..");
 const DATA_DIR = path.resolve(process.env.FELIX_DATA_DIR || ROOT);
 fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -47,11 +58,11 @@ const devSettings = getSessionDeveloperSettings(savedConfig);
 const config = {
   BOT_NAME: String(sessionConfig.BOT_NAME || savedConfig.BOT_NAME || "FELIX"),
   BOT_NICK: String(sessionConfig.BOT_NICK || savedConfig.BOT_NICK || "FELIX"),
-  NICK_GUARD_ENABLED: (sessionConfig.NICK_GUARD_ENABLED ?? savedConfig.NICK_GUARD_ENABLED) !== false,
+  NICK_GUARD_ENABLED: Boolean(sessionConfig.NICK_GUARD_ENABLED ?? savedConfig.NICK_GUARD_ENABLED ?? false),
   DEV_ID: devSettings.id,
   DEV_IDS: devSettings.ids,
   DEV_NICK: String(sessionConfig.DEV_NICK || (SESSION_ID === "1" ? savedConfig.DEV_NICK : "") || "FELIX DEVELOPER"),
-  DEV_NICK_GUARD_ENABLED: (sessionConfig.DEV_NICK_GUARD_ENABLED ?? (SESSION_ID === "1" ? savedConfig.DEV_NICK_GUARD_ENABLED : undefined)) !== false,
+  DEV_NICK_GUARD_ENABLED: Boolean(sessionConfig.DEV_NICK_GUARD_ENABLED ?? (SESSION_ID === "1" ? savedConfig.DEV_NICK_GUARD_ENABLED : undefined) ?? false),
   DEV_NAME: String(sessionConfig.DEV_NAME || savedConfig.DEV_NAME || "FELIX DEVELOPER"),
   DEV_PROFILE_URL: String(sessionConfig.DEV_PROFILE_URL || savedConfig.DEV_PROFILE_URL || "")
 };
@@ -63,7 +74,7 @@ function loadData() {
   catch {
     return {
       prefix: "/", freePrefix: false, protected: {}, savedMessages: [], owners: [], admins: [],
-      locked: {}, autoReplyMessages: [], autoReplyEnabled: {}, appstateAutoRenew: false,
+      locked: {}, autoReplyMessages: [], autoReplyEnabled: {}, appstateAutoRenew: true,
       addLockIds: [], addLockEnabled: {}, addLockGroups: {}
     };
   }
@@ -80,11 +91,18 @@ function saveConfigPatch(patchFn) {
 
 (() => {
   const init = loadData();
-  if (init.appstateAutoRenew !== false) { init.appstateAutoRenew = false; saveData(init); }
+  if (typeof init.appstateAutoRenew !== "boolean") {
+    init.appstateAutoRenew = true;
+    saveData(init);
+  }
 })();
 
-// ===== سلوك بشري طبيعي لتقليل اكتشاف الأتمتة وحماية الجلسة =====
-function humanDelay(minMs = 1200, maxMs = 3400) {
+// ===== طبقات محاكاة السلوك البشري وحماية الجلسة =====
+const FIVE_HOURS_MS = 5 * 60 * 60 * 1000;
+const MAX_ADDLOCK_ACCOUNTS = 5;
+let accountSafetyCooldownUntil = 0;
+
+function humanDelay(minMs = 1400, maxMs = 3600) {
   const low = Math.max(0, Number(minMs) || 0);
   const high = Math.max(low, Number(maxMs) || low);
   const wait = low + Math.floor(Math.random() * (high - low + 1));
@@ -94,6 +112,21 @@ function humanDelay(minMs = 1200, maxMs = 3400) {
 function isQuietHours() {
   const hour = new Date().getHours();
   return hour >= 1 && hour < 6;
+}
+
+function triggerAccountSafetyCooldown(ms = 120000, reason = "") {
+  accountSafetyCooldownUntil = Math.max(accountSafetyCooldownUntil, Date.now() + ms);
+  if (reason) {
+    console.log(`🛡️ تفعيل وضع أمان الجلسة مؤقتاً (${Math.round(ms / 1000)}ث): ${reason}`);
+  }
+}
+
+function isAccountUnderSafetyProtection(api) {
+  if (Date.now() < accountSafetyCooldownUntil) return true;
+  try {
+    if (isCoolingDown(api)) return true;
+  } catch {}
+  return false;
 }
 
 function formatUptime(ms) {
@@ -265,7 +298,7 @@ function createFlexibleFcaBridge(api) {
   };
 }
 
-fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => {
+fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: false, autoMarkDelivery: false, autoMarkRead: false }, (err, api) => {
   if (err) { writeBotStatus(false); console.log("خطأ الدخول:", String(err?.message || err || "").slice(0, 220)); return; }
 
   const BOT_ID = api.getCurrentUserID();
@@ -330,11 +363,11 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
     tick();
   }
 
-  // ===== نظام AddLock (مُعدّل على أساس بوت FELIX) =====
-  const ADD_TIMEOUT = 12000;
-  const INFO_TIMEOUT = 10000;
-  const RETRY_MIN = 3000;
-  const RETRY_MAX = 30000;
+  // ===== نظام AddLock السريع (بحد أقصى 5 حسابات لكل مجموعة) =====
+  const ADD_TIMEOUT = 10000;
+  const INFO_TIMEOUT = 8000;
+  const RETRY_MIN = 2500;
+  const RETRY_MAX = 25000;
 
   function readAddLockConfigFile() {
     try {
@@ -396,8 +429,9 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
       .replace(/^["'<>\[\]()]+|["'<>\[\](),]+$/g, "");
   }
 
-  function uniqueIDs(values) {
-    return [...new Set((Array.isArray(values) ? values : []).map(normalizeUID).filter(Boolean))];
+  function uniqueIDs(values, maxItems = MAX_ADDLOCK_ACCOUNTS) {
+    const out = [...new Set((Array.isArray(values) ? values : []).map(normalizeUID).filter(Boolean))];
+    return typeof maxItems === "number" ? out.slice(-maxItems) : out;
   }
 
   function addLockErrorText(error) {
@@ -419,8 +453,8 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
       return { enabled: false, accounts: [], links: [], pending: 0, lastEventAt: 0, lastSuccessAt: 0, retryAt: 0 };
     }
     let accounts = [];
-    if (Array.isArray(data.accounts)) accounts = uniqueIDs(data.accounts);
-    if (!accounts.length && Array.isArray(data.links)) accounts = uniqueIDs(data.links);
+    if (Array.isArray(data.accounts)) accounts = uniqueIDs(data.accounts, MAX_ADDLOCK_ACCOUNTS);
+    if (!accounts.length && Array.isArray(data.links)) accounts = uniqueIDs(data.links, MAX_ADDLOCK_ACCOUNTS);
     data.accounts = accounts;
     data.links = accounts.slice();
     data.enabled = Boolean(data.enabled);
@@ -491,14 +525,14 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
     }
 
     try {
-      await humanDelay(600, 1500);
+      await humanDelay(400, 900);
       const response = await axios.get(
         `https://www.facebook.com/${encodeURIComponent(username)}`,
         {
           headers: {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36"
           },
-          timeout: 9000,
+          timeout: 8000,
           maxRedirects: 4
         }
       );
@@ -579,7 +613,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
     if (!Array.isArray(list)) {
       throw new Error("Messenger لم يرجع قائمة أعضاء صالحة");
     }
-    return uniqueIDs(list);
+    return uniqueIDs(list, null);
   }
 
   async function isMemberConfirmed(tid, uid) {
@@ -611,7 +645,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
     if (!data) return false;
 
     const target = String(uid);
-    const before = uniqueIDs(data.accounts);
+    const before = uniqueIDs(data.accounts, MAX_ADDLOCK_ACCOUNTS);
     const after = before.filter((id) => String(id) !== target);
     if (before.length === after.length) return false;
 
@@ -628,14 +662,14 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
     if (!data) return;
 
     const target = String(uid);
-    const list = uniqueIDs(data.accounts);
+    const list = uniqueIDs(data.accounts, MAX_ADDLOCK_ACCOUNTS);
     const rest = list.filter((id) => String(id) !== target);
     if (rest.length !== list.length) {
       rest.push(target);
     }
 
-    data.accounts = rest;
-    data.links = rest.slice();
+    data.accounts = uniqueIDs(rest, MAX_ADDLOCK_ACCOUNTS);
+    data.links = data.accounts.slice();
     saveAddLockConfig(cfg);
   }
 
@@ -658,9 +692,8 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
 
     try {
       console.log("ADDLOCK", `⚡ محاولة إضافة ${candidate} إلى ${key}`);
-      await humanDelay(1800, 4200);
       await addLockAddUser(candidate, key);
-      await humanDelay(1500, 3000);
+      await humanDelay(650, 1250);
       const confirmed = await isMemberConfirmed(key, candidate);
 
       if (confirmed) {
@@ -678,6 +711,11 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
       console.log("ADDLOCK", `⚠️ تمت محاولة إضافة ${candidate} لكن لم يتم تأكيد العضوية`);
       return { status: "uncertain", uid: candidate };
     } catch (error) {
+      const errMsg = addLockErrorText(error);
+      if (/rate.?limit|temporarily blocked|too many|429|368|1545012|checkpoint/i.test(errMsg)) {
+        triggerAccountSafetyCooldown(90000, errMsg.slice(0, 120));
+      }
+
       if (isAlreadyMember(error)) {
         const confirmed = await isMemberConfirmed(key, candidate);
         if (confirmed) {
@@ -693,7 +731,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
         return { status: "full", uid: candidate };
       }
 
-      console.log("ADDLOCK", `❌ فشل إضافة ${candidate}: ${addLockErrorText(error)}`);
+      console.log("ADDLOCK", `❌ فشل إضافة ${candidate}: ${errMsg}`);
       return { status: "failed", uid: candidate, error };
     }
   }
@@ -708,7 +746,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
     if (!data?.enabled) return;
 
     const baseWait = Math.max(RETRY_MIN, Math.min(RETRY_MAX, state.retryMs || RETRY_MIN));
-    const jitter = Math.floor(Math.random() * 1800);
+    const jitter = Math.floor(Math.random() * 900);
     const wait = baseWait + jitter;
     state.retryMs = Math.min(RETRY_MAX, baseWait * 2);
 
@@ -722,13 +760,13 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
     const key = String(tid);
     const state = runtimeFor(key);
 
-    if (state.running || isCoolingDown(api)) return;
+    if (state.running || isAccountUnderSafetyProtection(api)) return;
     state.running = true;
     state.lastRun = Date.now();
 
     try {
       while (state.queue > 0) {
-        if (isCoolingDown(api)) {
+        if (isAccountUnderSafetyProtection(api)) {
           scheduleAddLockRetry(key);
           return;
         }
@@ -737,7 +775,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
         if (!data?.enabled) return;
         normalizeGroup(data);
 
-        const accounts = uniqueIDs(data.accounts);
+        const accounts = uniqueIDs(data.accounts, MAX_ADDLOCK_ACCOUNTS);
         if (!accounts.length) {
           console.log("ADDLOCK", `⚠️ لا توجد حسابات في قائمة ${key}`);
           scheduleAddLockRetry(key);
@@ -749,7 +787,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
         for (const candidate of accounts) {
           const latest = loadAddLockConfig()[key];
           if (!latest?.enabled) return;
-          if (!uniqueIDs(latest.accounts).includes(String(candidate))) continue;
+          if (!uniqueIDs(latest.accounts, MAX_ADDLOCK_ACCOUNTS).includes(String(candidate))) continue;
 
           const result = await attemptAccount(key, candidate);
 
@@ -757,13 +795,13 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
             consumeLeaveEvent(key);
             state.retryMs = RETRY_MIN;
             completed = true;
-            await humanDelay(2000, 4500);
+            await humanDelay(900, 1700);
             break;
           }
 
           if (result.status === "failed") {
             rotateFailedAccount(key, candidate);
-            await humanDelay(1200, 2600);
+            await humanDelay(600, 1200);
             continue;
           }
 
@@ -818,9 +856,10 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
     const k = String(tid || "").trim(); if (!k) return "";
     const dir = String(ev?.threadName || ev?.groupName || "").trim();
     if (dir) { threadTitleCache.set(k, { name: dir, at: Date.now() }); return dir; }
-    const c = threadTitleCache.get(k); if (c && Date.now() - c.at < 120000) return c.name;
+    const c = threadTitleCache.get(k); if (c && Date.now() - c.at < 180000) return c.name;
     const known = (loadData()?.botGroups || []).find(g => g && String(g.id) === k && g.name);
     if (known?.name) { const n = String(known.name).trim(); threadTitleCache.set(k, { name: n, at: Date.now() }); return n; }
+    if (isAccountUnderSafetyProtection(api)) return "";
     try {
       const fn = (await getThreadInfoSafe(api, [k]))?.[k]?.threadName;
       if (fn) { threadTitleCache.set(k, { name: String(fn).trim(), at: Date.now() }); return String(fn).trim(); }
@@ -839,6 +878,9 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
 
   let appStateRenewInterval = null;
   async function renewAppStateCookies() {
+    if (isAccountUnderSafetyProtection(api)) {
+      return { ok: false, reason: "وضع أمان الجلسة نشط مؤقتاً" };
+    }
     const ex = await extractCurrentAppState();
     if (!ex.ok || !ex.state) return { ok: false, reason: ex.reason };
     try {
@@ -855,10 +897,11 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
   function startAppStateAutoRenew() {
     if (appStateRenewInterval) clearInterval(appStateRenewInterval);
     appStateRenewInterval = setInterval(async () => {
-      if (!loadData().appstateAutoRenew) { stopAppStateAutoRenew(); return; }
+      if (loadData().appstateAutoRenew === false) { stopAppStateAutoRenew(); return; }
       const r = await renewAppStateCookies();
-      console.log(r.ok ? `🔄 تم تجديد الكوكيز (${r.count})` : `⚠️ تعذر التجديد: ${r.reason}`);
-    }, 900000);
+      console.log(r.ok ? `🔄 تم تجديد الكوكيز كل 5 ساعات (${r.count})` : `⚠️ تعذر التجديد: ${r.reason}`);
+    }, FIVE_HOURS_MS);
+    appStateRenewInterval.unref?.();
   }
   function stopAppStateAutoRenew() { if (appStateRenewInterval) { clearInterval(appStateRenewInterval); appStateRenewInterval = null; } }
 
@@ -878,7 +921,10 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
 
   const messageActivity = createMessageActivity({
     developerIds: config.DEV_IDS,
-    react: async (mid, tid) => { if (typeof api.setMessageReactionMqtt === "function") await api.setMessageReactionMqtt("❤️", mid, tid); }
+    react: async (mid, tid) => {
+      if (isAccountUnderSafetyProtection(api)) return;
+      if (typeof api.setMessageReactionMqtt === "function") await api.setMessageReactionMqtt("❤️", mid, tid);
+    }
   });
 
   installThreadOperationGuard(api);
@@ -895,31 +941,41 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
 
   if (typeof api.on === "function") {
     for (const evName of ["checkpoint", "checkpoint_282", "checkpoint_956", "loginBlocked", "sessionExpired", "account_inactive"]) {
-      api.on(evName, () => { reportedOnline = false; writeBotStatus(false); stopAppStateAutoRenew(); });
+      api.on(evName, () => {
+        reportedOnline = false;
+        writeBotStatus(false);
+        stopAppStateAutoRenew();
+        triggerAccountSafetyCooldown(300000, evName);
+      });
     }
   }
-  setInterval(() => writeBotStatus(reportedOnline), 5000);
+  setInterval(() => writeBotStatus(reportedOnline), 10000).unref?.();
   console.log("✅ يعمل | ID:", BOT_ID);
   installSendMessageCompat(api, trackMsg);
   const hostingInfo = { platform: os.platform(), arch: os.arch(), node: process.version };
 
+  // بدء تجديد الكوكيز تلقائياً كل 5 ساعات للحفاظ على الجلسة
+  if (loadData().appstateAutoRenew !== false) {
+    startAppStateAutoRenew();
+  }
+
   async function discoverBotGroups() {
-    if (discRunning || isCoolingDown(api)) return false;
+    if (discRunning || isAccountUnderSafetyProtection(api)) return false;
     discRunning = true;
     try {
       const d = loadData(), known = new Map((d.botGroups || []).map(g => [String(g.id), g]));
       let cur = null;
-      for (let p = 0; p < 25; p++) {
-        const list = await getThreadListSafe(api, 100, cur, ["INBOX", "ARCHIVED"]);
+      for (let p = 0; p < 10; p++) {
+        const list = await getThreadListSafe(api, 50, cur, ["INBOX"]);
         if (!Array.isArray(list) || !list.length) break;
         for (const t of list) {
           if (t?.isGroup && t?.threadID) { const id = String(t.threadID), name = t.threadName || id; known.set(id, { id, name }); threadTitleCache.set(id, { name, at: Date.now() }); }
         }
-        if (list.length < 100) break;
+        if (list.length < 50) break;
         const nxt = Number(list[list.length - 1].timestamp);
         if (!Number.isSafeInteger(nxt) || nxt <= 0 || nxt === cur) break;
         cur = nxt;
-        await humanDelay(600, 1400);
+        await humanDelay(1800, 3500);
       }
       d.botGroups = [...known.values()]; d.groupsUpdatedAt = new Date().toISOString(); saveData(d);
       return true;
@@ -927,15 +983,15 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
   }
 
   async function checkBotNicknames() {
-    if (nickRunning || isCoolingDown(api) || isQuietHours()) return;
+    if (nickRunning || isAccountUnderSafetyProtection(api) || isQuietHours()) return;
     nickRunning = true;
     try {
       let latest = {}; try { latest = JSON.parse(fs.readFileSync(path.join(DATA_DIR, "config.json"), "utf8")); } catch {}
       const s = latest.SESSIONS?.[SESSION_ID] || {}, leg = SESSION_ID === "1" ? latest : {};
       config.BOT_NICK = String(s.BOT_NICK || latest.BOT_NICK || config.BOT_NICK);
       config.DEV_NICK = String(s.DEV_NICK || leg.DEV_NICK || config.DEV_NICK);
-      config.NICK_GUARD_ENABLED = (s.NICK_GUARD_ENABLED ?? latest.NICK_GUARD_ENABLED) !== false;
-      config.DEV_NICK_GUARD_ENABLED = (s.DEV_NICK_GUARD_ENABLED ?? leg.DEV_NICK_GUARD_ENABLED) !== false;
+      config.NICK_GUARD_ENABLED = Boolean(s.NICK_GUARD_ENABLED ?? latest.NICK_GUARD_ENABLED ?? false);
+      config.DEV_NICK_GUARD_ENABLED = Boolean(s.DEV_NICK_GUARD_ENABLED ?? leg.DEV_NICK_GUARD_ENABLED ?? false);
       const ds = getSessionDeveloperSettings(latest); config.DEV_ID = ds.id; config.DEV_IDS = ds.ids;
 
       const targets = [
@@ -946,16 +1002,17 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
 
       const d = loadData();
       const ids = [...new Set([...(d.botGroups || []).map(g => g?.id), ...Object.keys(d.protected || {}), ...Object.keys(d.nicknameProtections || {})].map(x => String(x || "")).filter(Boolean))];
-      for (let i = 0; i < ids.length; i += 20) {
-        const batch = ids.slice(i, i + 20);
-        let infos; try { infos = await getThreadInfoSafe(api, batch); } catch { if (isCoolingDown(api)) break; continue; }
+      for (let i = 0; i < ids.length; i += 10) {
+        if (isAccountUnderSafetyProtection(api)) break;
+        const batch = ids.slice(i, i + 10);
+        let infos; try { infos = await getThreadInfoSafe(api, batch); } catch { if (isAccountUnderSafetyProtection(api)) break; continue; }
         for (const id of batch) {
           const info = infos?.[id]; if (!info) continue;
           const nicks = info.nicknames || info.customNicknames || {}, grpNick = loadData().nicknameProtections?.[id];
           for (const tg of targets) {
             if (tg.label === "المطور" && typeof grpNick === "string" && grpNick.trim()) continue;
             if ((nicks[tg.id] || "") !== tg.nickname) {
-              try { await setNicknameCompat(tg.nickname, id, tg.id); await humanDelay(1400, 3200); } catch {}
+              try { await setNicknameCompat(tg.nickname, id, tg.id); await humanDelay(2500, 5000); } catch {}
             }
           }
         }
@@ -964,30 +1021,39 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
   }
 
   async function checkSavedGroupNames() {
-    if (nameRunning || isCoolingDown(api) || isQuietHours()) return;
+    if (nameRunning || isAccountUnderSafetyProtection(api) || isQuietHours()) return;
     nameRunning = true;
     try {
       const saved = loadData().savedGroupNames || {};
       const ids = Object.keys(saved).filter(id => typeof saved[id] === "string" && saved[id].trim());
-      for (let i = 0; i < ids.length; i += 20) {
-        const batch = ids.slice(i, i + 20);
-        let infos; try { infos = await getThreadInfoSafe(api, batch); } catch { if (isCoolingDown(api)) break; continue; }
+      for (let i = 0; i < ids.length; i += 10) {
+        if (isAccountUnderSafetyProtection(api)) break;
+        const batch = ids.slice(i, i + 10);
+        let infos; try { infos = await getThreadInfoSafe(api, batch); } catch { if (isAccountUnderSafetyProtection(api)) break; continue; }
         for (const id of batch) {
           const wanted = loadData().savedGroupNames?.[id], info = infos?.[id];
           if (!wanted || !info || (info.threadName || info.name || "") === wanted) continue;
-          if (Date.now() - (nameLastAttempt.get(id) || 0) < 30000) continue;
+          if (Date.now() - (nameLastAttempt.get(id) || 0) < 60000) continue;
           nameLastAttempt.set(id, Date.now());
-          try { await setGroupNameCompat(wanted, id); await humanDelay(1200, 2800); } catch {}
+          try { await setGroupNameCompat(wanted, id); await humanDelay(2400, 4800); } catch {}
         }
       }
     } finally { nameRunning = false; }
   }
 
-  discoverBotGroups().then(checkBotNicknames);
-  setInterval(checkBotNicknames, 12000);
-  checkSavedGroupNames();
-  setInterval(checkSavedGroupNames, 35000);
-  setInterval(discoverBotGroups, 300000);
+  // تأخير أولي لطيف بعد تسجيل الدخول قبل أي استعلامات خلفية
+  setTimeout(async () => {
+    await humanDelay(4000, 8000);
+    await discoverBotGroups();
+    await humanDelay(2500, 5000);
+    await checkBotNicknames();
+    await humanDelay(2500, 5000);
+    await checkSavedGroupNames();
+  }, 5000).unref?.();
+
+  setInterval(checkBotNicknames, 60000).unref?.();
+  setInterval(checkSavedGroupNames, 90000).unref?.();
+  setInterval(discoverBotGroups, 900000).unref?.();
   try { if (typeof api.setOptions === "function") api.setOptions({ listenEvents: true }); } catch {}
 
   api.listenMqtt(async (err, event) => {
@@ -995,12 +1061,17 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
       const txt = String(err?.message || err || "");
       if (/checkpoint|logged.?out|login required|invalid app.?state|session.{0,20}(expired|invalid)|authentication|not authenticated|too many sessions|multiple sessions|session limit|rate.?limit|temporarily blocked|http\s*429|\b429\b|\b368\b|\b1545012\b/i.test(txt)) {
         reportedOnline = false; writeBotStatus(false); stopAppStateAutoRenew();
+        triggerAccountSafetyCooldown(180000, txt.slice(0, 120));
         if (!sessionErrorLogged) { sessionErrorLogged = true; console.log("⚠️ انتهت أو قُيّدت جلسة الحساب."); }
       }
       return;
     }
     if (!event) return;
-    if (["account_inactive", "stop_listen"].includes(String(event.type || ""))) { reportedOnline = false; writeBotStatus(false); stopAppStateAutoRenew(); return; }
+    if (["account_inactive", "stop_listen"].includes(String(event.type || ""))) {
+      reportedOnline = false; writeBotStatus(false); stopAppStateAutoRenew();
+      triggerAccountSafetyCooldown(300000, String(event.type || ""));
+      return;
+    }
     reportedOnline = true; sessionErrorLogged = false;
     try { stats.recordMessage(event); } catch {}
 
@@ -1009,7 +1080,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
       const mid = String(event.messageID || "").trim(), rid = String(event.userID || event.senderID || "").trim();
       if ((emo === "🪽" || emo === "💠") && mid && rid !== String(BOT_ID)) {
         const isMine = botOwnMessageIds.has(mid) || (botSentMessages[String(event.threadID || "")] || []).includes(mid);
-        if (isMine) { await humanDelay(350, 950); await fcaBridge.unsendCompat(mid); botOwnMessageIds.delete(mid); }
+        if (isMine) { await humanDelay(400, 950); await fcaBridge.unsendCompat(mid); botOwnMessageIds.delete(mid); }
       }
       return;
     }
@@ -1046,7 +1117,11 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
 
     if (["message", "message_reply"].includes(event.type) && evTid) {
       const snd = String(event.senderID || "");
-      if (snd && snd !== String(BOT_ID)) { const ds = devilSessions.get(evTid); if (ds?.active) ds.consecutiveBotMessages = 0; }
+      if (snd && snd !== String(BOT_ID)) {
+        const ds = devilSessions.get(evTid);
+        if (ds?.active) ds.consecutiveBotMessages = 0;
+        try { recordIncomingActivityForAngel(automicTimers, event); } catch {}
+      }
     }
 
     const botAdded = event.logMessageType === "log:subscribe" && Array.isArray(event.logMessageData?.addedParticipants) &&
@@ -1067,7 +1142,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
 
     if (senderID !== String(BOT_ID) && data.autoReplyEnabled?.[evTid] === true && Array.isArray(data.autoReplyMessages)) {
       const pool = data.autoReplyMessages.filter(v => typeof v === "string" && v.trim());
-      if (pool.length) { try { await humanDelay(700, 1800); await sendMessageAsync(api, pool[Math.floor(Math.random() * pool.length)], event.threadID, event.messageID); } catch {} }
+      if (pool.length) { try { await humanDelay(1100, 2400); await sendMessageAsync(api, pool[Math.floor(Math.random() * pool.length)], event.threadID, event.messageID); } catch {} }
     }
 
     let liveCfg = config;
@@ -1078,12 +1153,12 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
     const admins = [...new Set([...owners, ...(data.admins || []).map(String)])], isAdmin = isOwner || admins.includes(senderID);
 
     if (senderID !== String(BOT_ID) && isAdmin && /^(?:\/|!)?يافليكس$/i.test(body)) {
-      try { await humanDelay(500, 1200); await sendMessageAsync(api, "نعم ياربي", event.threadID, event.messageID); } catch {}
+      try { await humanDelay(600, 1400); await sendMessageAsync(api, "نعم ياربي", event.threadID, event.messageID); } catch {}
       return;
     }
 
     if (new Set([...(config.DEV_IDS || []), config.DEV_ID].filter(Boolean).map(String)).has(senderID)) {
-      if (body === "._.") { try { await humanDelay(500, 1200); await sendMessageAsync(api, "نحبك يا خالقي", event.threadID); } catch {} return; }
+      if (body === "._.") { try { await humanDelay(600, 1400); await sendMessageAsync(api, "نحبك يا خالقي", event.threadID); } catch {} return; }
       if (body === "مح" && event.messageID && typeof api.setMessageReactionMqtt === "function") {
         try { await api.setMessageReactionMqtt("❤️", String(event.messageID), String(event.threadID)); } catch {}
         return;
@@ -1153,7 +1228,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
         if (!isDeveloper) { await sendMessageAsync(api, "⛔ للمطور فقط.", event.threadID, event.messageID).catch(() => {}); return; }
         const ex = await extractCurrentAppState(), list = ex.ok && Array.isArray(ex.state) ? ex.state : (Array.isArray(appState) ? appState : []);
         const keys = new Set(list.map(c => String(c?.key || "").toLowerCase())), okEss = keys.has("c_user") && (keys.has("xs") || keys.has("datr"));
-        await sendMessageAsync(api, ["🍪 فحص الكوكيز:", `• الحالة: ${okEss && reportedOnline ? "✅ جيدة وفعّالة" : "⚠️ تحتاج مراجعة"}`, `• عدد العناصر: ${list.length}`, `• التجديد التلقائي: ${loadData().appstateAutoRenew ? "مفعل 🔄" : "متوقف 🛑"}`].join("\n"), event.threadID, event.messageID).catch(() => {});
+        await sendMessageAsync(api, ["🍪 فحص الكوكيز:", `• الحالة: ${okEss && reportedOnline ? "✅ جيدة وفعّالة" : "⚠️ تحتاج مراجعة"}`, `• عدد العناصر: ${list.length}`, `• التجديد التلقائي (كل 5 ساعات): ${loadData().appstateAutoRenew !== false ? "مفعل 🔄" : "متوقف 🛑"}`].join("\n"), event.threadID, event.messageID).catch(() => {});
         return;
       }
 
@@ -1197,8 +1272,8 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
       if (cmd === "orders") {
         const cats = [
           { name: "ترفيه", cmds: [["penterest", "بحث صور بنترست حتى 5 صور."], ["يافليكس", "رد فوري للأدمن والمطور (نعم ياربي)."]] },
-          { name: "إدارة القروبات والطلبات", cmds: [["groups", "قائمة القروبات والطلبات (ارسال / اسم / فك / كنية / قبول)."], ["nickbot", "تغيير وحماية كنية البوت."], ["addlock", "تعويض فوري عند مغادرة أو طرد عضو باستخدام قائمة الحسابات."], ["devil", "إرسال متقطع بمدى ثواني ثم 16 دقيقة وهروب."], ["طلبات صداقة", "عرض وقبول أو حذف طلبات الصداقة."]] },
-          { name: "الصلاحيات والجلسة", cmds: [["addadminbot", "إضافة أدمن للبوت."], ["adminbot", "عرض وحذف أدمن البوت."], ["appstate", "تشغيل/إيقاف تجديد الكوكيز."], ["cockis", "فحص حالة الكوكيز."]] },
+          { name: "إدارة القروبات والطلبات", cmds: [["groups", "قائمة القروبات والطلبات (ارسال / اسم / فك / كنية / قبول)."], ["nickbot", "تغيير وحماية كنية البوت."], ["addlock", "تعويض فوري عند مغادرة أو طرد عضو باستخدام حتى 5 حسابات."], ["devil", "إرسال متقطع بمدى ثواني ثم 16 دقيقة وهروب."], ["طلبات صداقة", "عرض وقبول أو حذف طلبات الصداقة."]] },
+          { name: "الصلاحيات والجلسة", cmds: [["addadminbot", "إضافة أدمن للبوت."], ["adminbot", "عرض وحذف أدمن البوت."], ["appstate", "تشغيل/إيقاف تجديد الكوكيز كل 5 ساعات."], ["cockis", "فحص حالة الكوكيز."]] },
           { name: "النظام", cmds: [["مدة", "حالة التشغيل والذاكرة والمعرّفات."]] }
         ];
         const rawN = String(args[1] || "").trim();
@@ -1255,7 +1330,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
             api,
             "🔒 AddLock\n" +
             `الحالة: ${gData.enabled ? "✅ مفعّل" : "⏹ موقوف"}\n` +
-            `الحسابات في القائمة: ${gData.accounts.length}\n` +
+            `الحسابات في القائمة: ${gData.accounts.length}/${MAX_ADDLOCK_ACCOUNTS}\n` +
             `آخر إضافة: ${gData.lastSuccessAt ? new Date(gData.lastSuccessAt).toLocaleString() : "لا يوجد"}`,
             currentTid,
             event.messageID
@@ -1272,7 +1347,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
           const lines = ["📋 AddLock"];
           for (const [id, gData] of entries) {
             normalizeGroup(gData);
-            lines.push(`${gData.enabled ? "✅" : "⏹"} ${id} | حسابات القائمة: ${gData.accounts.length}`);
+            lines.push(`${gData.enabled ? "✅" : "⏹"} ${id} | حسابات القائمة: ${gData.accounts.length}/${MAX_ADDLOCK_ACCOUNTS}`);
           }
           await sendMessageAsync(api, lines.join("\n"), currentTid, event.messageID).catch(() => {});
           return;
@@ -1325,7 +1400,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
           else failed.push(String(raw));
         }
 
-        const clean = uniqueIDs(resolved);
+        const clean = uniqueIDs(resolved, MAX_ADDLOCK_ACCOUNTS);
         if (!clean.length) {
           await sendMessageAsync(
             api,
@@ -1349,7 +1424,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
         }
         normalizeGroup(cfg[targetTid]);
 
-        cfg[targetTid].accounts = uniqueIDs([...cfg[targetTid].accounts, ...clean]);
+        cfg[targetTid].accounts = uniqueIDs([...cfg[targetTid].accounts, ...clean], MAX_ADDLOCK_ACCOUNTS);
         cfg[targetTid].links = cfg[targetTid].accounts.slice();
         cfg[targetTid].enabled = true;
         saveAddLockConfig(cfg);
@@ -1357,7 +1432,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
         let reply =
           "✅ تم تجهيز وتفعيل AddLock مباشرة\n" +
           `📌 المجموعة: ${targetTid}\n` +
-          `👤 الحسابات المحفوظة: ${cfg[targetTid].accounts.length}`;
+          `👤 الحسابات المحفوظة: ${cfg[targetTid].accounts.length}/${MAX_ADDLOCK_ACCOUNTS}`;
 
         if (failed.length) {
           reply += `\n⚠️ تعذر حل ${failed.length} رابط، ولم يتم حذف الحسابات القديمة.`;
@@ -1487,8 +1562,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
     stats.recordCommand(cmd, senderID, event.threadID);
     if (!canExecuteCommand({ cmd, isDeveloper, isOwner, isAdmin, publicMode: data.publicMode === true })) { stats.recordUnauthorized(cmd); return; }
 
-    try { if (typeof api.sendTypingIndicator === "function") await api.sendTypingIndicator(String(event.threadID), true, { duration: 3000, autoStop: true }); } catch {}
-    await humanDelay(1800, 3400);
+    await humanDelay(1400, 2900);
 
     try {
       if (hasCC) {
