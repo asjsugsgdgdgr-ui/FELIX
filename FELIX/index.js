@@ -2,21 +2,22 @@ const fcaLogin = require("@dongdev/fca-unofficial");
 const { getThreadInfoSafe, getThreadListSafe, isCoolingDown, installThreadOperationGuard } = require("./thread-info-guard");
 const fs = require("fs");
 const path = require("path");
-const ROOT = path.resolve(__dirname, "..");
-const DATA_DIR = path.resolve(process.env.FELIX_DATA_DIR || ROOT);
-fs.mkdirSync(DATA_DIR, { recursive: true });
+const axios = require("axios");
 const os = require("os");
 const stats = require("./stats");
 const { canExecuteCommand } = require("./command-access");
 const { createMessageActivity } = require("./message-activity");
 const installSendMessageCompat = require("./send-message-compat");
 
-process.on("uncaughtException", (err) => console.log("خطأ:", err?.message || err));
-process.on("unhandledRejection", (reason) => console.log("خطأ:", reason?.message || reason));
+const ROOT = path.resolve(__dirname, "..");
+const DATA_DIR = path.resolve(process.env.FELIX_DATA_DIR || ROOT);
+fs.mkdirSync(DATA_DIR, { recursive: true });
+
+process.on("uncaughtException", (e) => console.log("خطأ:", e?.message || e));
+process.on("unhandledRejection", (r) => console.log("خطأ:", r?.message || r));
 
 const savedConfig = (() => {
-  try { return JSON.parse(fs.readFileSync(path.join(DATA_DIR, "config.json"), "utf8")); }
-  catch { return {}; }
+  try { return JSON.parse(fs.readFileSync(path.join(DATA_DIR, "config.json"), "utf8")); } catch { return {}; }
 })();
 const SESSION_ID = String(process.env.FELIX_SESSION_ID || "1");
 if (!/^[123]$/.test(SESSION_ID)) throw new Error("رقم الجلسة غير صالح");
@@ -26,1591 +27,1478 @@ const COOKIES_BACKUP_FILE = path.join(DATA_DIR, "cookies" + SESSION_SUFFIX + ".t
 const DATA_FILE = path.join(DATA_DIR, "data" + SESSION_SUFFIX + ".json");
 const STATUS_FILE = path.join(DATA_DIR, "bot-status" + SESSION_SUFFIX + ".json");
 const CUSTOM_COMMANDS_FILE = path.join(DATA_DIR, "custom-commands" + SESSION_SUFFIX + ".json");
+const ADDLOCK_DATA_FILE = path.join(DATA_DIR, "addLockConfig" + SESSION_SUFFIX + ".json");
 const sessionConfig = savedConfig.SESSIONS?.[SESSION_ID] || {};
-const environmentDevIds = String(process.env.DEV_IDS || "")
-  .split(",").map(value => value.trim()).filter(value => /^[0-9]{5,25}$/.test(value));
+const envDevIds = String(process.env.DEV_IDS || "").split(",").map(v => v.trim()).filter(v => /^[0-9]{5,25}$/.test(v));
 
-function getSessionDeveloperSettings(sourceConfig = {}) {
-  const session = sourceConfig.SESSIONS?.[SESSION_ID] || {};
-  let rawIds = [];
-
-  if (Array.isArray(session.DEV_IDS)) {
-    rawIds = session.DEV_IDS;
-  } else if (session.DEV_ID) {
-    rawIds = [session.DEV_ID];
-  } else if (SESSION_ID === "1") {
-    rawIds = [
-      ...(Array.isArray(sourceConfig.DEV_IDS) ? sourceConfig.DEV_IDS : []),
-      sourceConfig.DEV_ID,
-      process.env.DEV_ID,
-      ...environmentDevIds
-    ];
+function getSessionDeveloperSettings(src = {}) {
+  const s = src.SESSIONS?.[SESSION_ID] || {};
+  let raw = Array.isArray(s.DEV_IDS) ? s.DEV_IDS : (s.DEV_ID ? [s.DEV_ID] : []);
+  if (!raw.length && SESSION_ID === "1") {
+    raw = [...(Array.isArray(src.DEV_IDS) ? src.DEV_IDS : []), src.DEV_ID, process.env.DEV_ID, ...envDevIds];
   }
-
-  const ids = [...new Set(rawIds.map(String)
-    .map(value => value.trim())
-    .filter(value => /^[0-9]{5,25}$/.test(value)))].slice(0, 50);
-
-  const preferredId = String(
-    session.DEV_ID ||
-    (SESSION_ID === "1" ? sourceConfig.DEV_ID || process.env.DEV_ID || "" : "") ||
-    ids[0] || ""
-  ).trim();
-
-  if (/^[0-9]{5,25}$/.test(preferredId) && !ids.includes(preferredId)) {
-    ids.unshift(preferredId);
-  }
-
-  return {
-    id: /^[0-9]{5,25}$/.test(preferredId) ? preferredId : (ids[0] || ""),
-    ids
-  };
+  const ids = [...new Set(raw.map(v => String(v || "").trim()).filter(v => /^[0-9]{5,25}$/.test(v)))].slice(0, 50);
+  const pref = String(s.DEV_ID || (SESSION_ID === "1" ? src.DEV_ID || process.env.DEV_ID || "" : "") || ids[0] || "").trim();
+  if (/^[0-9]{5,25}$/.test(pref) && !ids.includes(pref)) ids.unshift(pref);
+  return { id: /^[0-9]{5,25}$/.test(pref) ? pref : (ids[0] || ""), ids };
 }
 
-const developerSettings = getSessionDeveloperSettings(savedConfig);
-const DEV_ID = developerSettings.id;
-const DEV_IDS = developerSettings.ids;
-
-const DEFAULT_BOT_NAME = "FELIX";
-const DEFAULT_DEV_NICK = "FELIX DEVELOPER";
-const DEFAULT_DEV_NAME = "FELIX DEVELOPER";
-const DEVELOPER_PROFILE_URL = "";
-
+const devSettings = getSessionDeveloperSettings(savedConfig);
 const config = {
-  BOT_NAME: String(sessionConfig.BOT_NAME || savedConfig.BOT_NAME || DEFAULT_BOT_NAME),
-  BOT_NICK: String(sessionConfig.BOT_NICK || savedConfig.BOT_NICK || DEFAULT_BOT_NAME),
+  BOT_NAME: String(sessionConfig.BOT_NAME || savedConfig.BOT_NAME || "FELIX"),
+  BOT_NICK: String(sessionConfig.BOT_NICK || savedConfig.BOT_NICK || "FELIX"),
   NICK_GUARD_ENABLED: (sessionConfig.NICK_GUARD_ENABLED ?? savedConfig.NICK_GUARD_ENABLED) !== false,
-  DEV_ID,
-  DEV_IDS,
-  DEV_NICK: String(sessionConfig.DEV_NICK || (SESSION_ID === "1" ? savedConfig.DEV_NICK : "") || DEFAULT_DEV_NICK),
-  DEV_NICK_GUARD_ENABLED: (
-    sessionConfig.DEV_NICK_GUARD_ENABLED ??
-    (SESSION_ID === "1" ? savedConfig.DEV_NICK_GUARD_ENABLED : undefined)
-  ) !== false,
-  DEV_NAME: String(sessionConfig.DEV_NAME || savedConfig.DEV_NAME || DEFAULT_DEV_NAME),
-  DEV_PROFILE_URL: String(sessionConfig.DEV_PROFILE_URL || savedConfig.DEV_PROFILE_URL || DEVELOPER_PROFILE_URL)
+  DEV_ID: devSettings.id,
+  DEV_IDS: devSettings.ids,
+  DEV_NICK: String(sessionConfig.DEV_NICK || (SESSION_ID === "1" ? savedConfig.DEV_NICK : "") || "FELIX DEVELOPER"),
+  DEV_NICK_GUARD_ENABLED: (sessionConfig.DEV_NICK_GUARD_ENABLED ?? (SESSION_ID === "1" ? savedConfig.DEV_NICK_GUARD_ENABLED : undefined)) !== false,
+  DEV_NAME: String(sessionConfig.DEV_NAME || savedConfig.DEV_NAME || "FELIX DEVELOPER"),
+  DEV_PROFILE_URL: String(sessionConfig.DEV_PROFILE_URL || savedConfig.DEV_PROFILE_URL || "")
 };
 
 const appState = JSON.parse(fs.readFileSync(SESSION_FILE, "utf8"));
 
 function loadData() {
-  try {
-    return JSON.parse(fs.readFileSync(DATA_FILE, "utf8"));
-  } catch {
+  try { return JSON.parse(fs.readFileSync(DATA_FILE, "utf8")); }
+  catch {
     return {
-      prefix: "/",
-      freePrefix: false,
-      protected: {},
-      savedMessages: [],
-      owners: [],
-      admins: [],
-      locked: {},
-      autoReplyMessages: [],
-      autoReplyEnabled: {},
-      appstateAutoRenew: false
+      prefix: "/", freePrefix: false, protected: {}, savedMessages: [], owners: [], admins: [],
+      locked: {}, autoReplyMessages: [], autoReplyEnabled: {}, appstateAutoRenew: false,
+      addLockIds: [], addLockEnabled: {}, addLockGroups: {}
     };
   }
 }
 
-function saveData(data) {
-  fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, 2));
-}
+function saveData(d) { fs.writeFileSync(DATA_FILE, JSON.stringify(d, null, 2)); }
 
 function saveConfigPatch(patchFn) {
   let latest = {};
-  try {
-    latest = JSON.parse(fs.readFileSync(path.join(DATA_DIR, "config.json"), "utf8"));
-  } catch {
-    latest = {};
-  }
+  try { latest = JSON.parse(fs.readFileSync(path.join(DATA_DIR, "config.json"), "utf8")); } catch {}
   patchFn(latest);
   fs.writeFileSync(path.join(DATA_DIR, "config.json"), JSON.stringify(latest, null, 2));
 }
 
-// عند بدء تشغيل البوت تكون ميزة تجديد الكوكيز متوقفة دائماً
 (() => {
-  const initialData = loadData();
-  if (initialData.appstateAutoRenew !== false) {
-    initialData.appstateAutoRenew = false;
-    saveData(initialData);
-  }
+  const init = loadData();
+  if (init.appstateAutoRenew !== false) { init.appstateAutoRenew = false; saveData(init); }
 })();
 
+// ===== سلوك بشري طبيعي لتقليل اكتشاف الأتمتة وحماية الجلسة =====
+function humanDelay(minMs = 1200, maxMs = 3400) {
+  const low = Math.max(0, Number(minMs) || 0);
+  const high = Math.max(low, Number(maxMs) || low);
+  const wait = low + Math.floor(Math.random() * (high - low + 1));
+  return new Promise((resolve) => setTimeout(resolve, wait));
+}
+
+function isQuietHours() {
+  const hour = new Date().getHours();
+  return hour >= 1 && hour < 6;
+}
+
 function formatUptime(ms) {
-  const totalSec = Math.max(0, Math.floor(ms / 1000));
-  const days = Math.floor(totalSec / 86400);
-  const hours = Math.floor((totalSec % 86400) / 3600);
-  const minutes = Math.floor((totalSec % 3600) / 60);
-  const seconds = totalSec % 60;
-  const parts = [];
-  if (days > 0) parts.push(`${days}ي`);
-  if (hours > 0) parts.push(`${hours}س`);
-  if (minutes > 0) parts.push(`${minutes}د`);
-  parts.push(`${seconds}ث`);
-  return parts.join(" ");
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  const d = Math.floor(sec / 86400), h = Math.floor((sec % 86400) / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+  return [d && `${d}ي`, h && `${h}س`, m && `${m}د`, `${s}ث`].filter(Boolean).join(" ");
 }
 
 function formatRamUsage() {
-  const usedBytes = process.memoryUsage().rss;
-  const usedMb = (usedBytes / (1024 * 1024)).toFixed(1);
-  const totalMb = (os.totalmem() / (1024 * 1024)).toFixed(0);
-  return `${usedMb} MB / ${totalMb} MB`;
+  return `${(process.memoryUsage().rss / 1048576).toFixed(1)} MB / ${(os.totalmem() / 1048576).toFixed(0)} MB`;
 }
 
 async function fetchPinterestImages(query, limit = 5) {
-  const cleanQuery = String(query || "").trim();
-  if (!cleanQuery) return [];
-
+  const q = String(query || "").trim();
+  if (!q) return [];
   const urls = new Set();
-
   try {
-    const sourceUrl = `/search/pins/?q=${encodeURIComponent(cleanQuery)}`;
-    const resourceData = encodeURIComponent(JSON.stringify({
-      options: {
-        query: cleanQuery,
-        scope: "pins",
-        page_size: Math.max(limit * 4, 15)
-      },
-      context: {}
-    }));
-    const apiUrl = `https://www.pinterest.com/resource/BaseSearchResource/get/?source_url=${encodeURIComponent(sourceUrl)}&data=${resourceData}`;
-
-    const res = await fetch(apiUrl, {
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-        "Accept": "application/json, text/javascript, */*; q=0.01",
-        "X-Requested-With": "XMLHttpRequest",
-        "Referer": `https://www.pinterest.com${sourceUrl}`
-      },
+    const srcUrl = `/search/pins/?q=${encodeURIComponent(q)}`;
+    const resData = encodeURIComponent(JSON.stringify({ options: { query: q, scope: "pins", page_size: Math.max(limit * 4, 15) }, context: {} }));
+    const r = await fetch(`https://www.pinterest.com/resource/BaseSearchResource/get/?source_url=${encodeURIComponent(srcUrl)}&data=${resData}`, {
+      headers: { "User-Agent": "Mozilla/5.0", "X-Requested-With": "XMLHttpRequest", "Referer": `https://www.pinterest.com${srcUrl}` },
       signal: AbortSignal.timeout(12000)
     });
-
-    if (res.ok) {
-      const json = await res.json();
-      const results = json?.resource_response?.data?.results;
-      if (Array.isArray(results)) {
-        for (const item of results) {
-          const origUrl = item?.images?.orig?.url;
-          const largeUrl = item?.images?.["736x"]?.url || item?.images?.["564x"]?.url;
-          const chosen = origUrl || largeUrl;
-          if (typeof chosen === "string" && /^https?:\/\//i.test(chosen)) {
-            urls.add(chosen);
-            if (urls.size >= limit) break;
-          }
-        }
+    if (r.ok) {
+      for (const it of (await r.json())?.resource_response?.data?.results || []) {
+        const u = it?.images?.orig?.url || it?.images?.["736x"]?.url || it?.images?.["564x"]?.url;
+        if (typeof u === "string" && /^https?:\/\//i.test(u)) { urls.add(u); if (urls.size >= limit) break; }
       }
     }
   } catch {}
-
   if (urls.size < limit) {
     try {
-      const searchPageUrl = `https://www.pinterest.com/search/pins/?q=${encodeURIComponent(cleanQuery)}`;
-      const res = await fetch(searchPageUrl, {
-        headers: {
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-          "Accept-Language": "en-US,en;q=0.9"
-        },
-        signal: AbortSignal.timeout(12000)
-      });
-
-      if (res.ok) {
-        const html = await res.text();
-        const matches = html.match(/https:\/\/i\.pinimg\.com\/(?:originals|736x|564x)\/[a-zA-Z0-9_/.-]+\.(?:jpg|jpeg|png|webp)/gi) || [];
-        for (const match of matches) {
-          const highRes = match.replace(/\/(?:736x|564x)\//, "/originals/");
-          urls.add(highRes);
+      const r = await fetch(`https://www.pinterest.com/search/pins/?q=${encodeURIComponent(q)}`, { headers: { "User-Agent": "Mozilla/5.0" }, signal: AbortSignal.timeout(12000) });
+      if (r.ok) {
+        const html = await r.text();
+        for (const m of html.match(/https:\/\/i\.pinimg\.com\/(?:originals|736x|564x)\/[a-zA-Z0-9_/.-]+\.(?:jpg|jpeg|png|webp)/gi) || []) {
+          urls.add(m.replace(/\/(?:736x|564x)\//, "/originals/"));
           if (urls.size >= limit) break;
         }
       }
     } catch {}
   }
-
   return [...urls].slice(0, limit);
 }
 
 const commands = {};
-fs.readdirSync(path.join(ROOT, "commands")).sort().forEach(file => {
-  if (!file.endsWith(".js")) return;
-  const commandName = file.slice(0, -3);
-  const handler = require(path.join(ROOT, "commands", file));
-  commands[commandName] = handler;
-  for (const alias of Array.isArray(handler.aliases) ? handler.aliases : []) {
-    const aliasName = String(alias || "").trim().toLowerCase();
-    if (!aliasName || Object.prototype.hasOwnProperty.call(commands, aliasName)) continue;
-    Object.defineProperty(commands, aliasName, {
-      value: handler,
-      enumerable: false,
-      configurable: true,
-      writable: true
-    });
+for (const file of fs.readdirSync(path.join(ROOT, "commands")).sort()) {
+  if (!file.endsWith(".js")) continue;
+  const h = require(path.join(ROOT, "commands", file));
+  commands[file.slice(0, -3)] = h;
+  for (const al of Array.isArray(h.aliases) ? h.aliases : []) {
+    const k = String(al || "").trim().toLowerCase();
+    if (k && !Object.prototype.hasOwnProperty.call(commands, k)) {
+      Object.defineProperty(commands, k, { value: h, enumerable: false, configurable: true, writable: true });
+    }
   }
-});
+}
 
 const events = {};
-fs.readdirSync(path.join(ROOT, "events")).forEach(file => {
-  if (file.endsWith(".js")) {
-    events[file.replace(".js", "")] = require(path.join(ROOT, "events", file));
-  }
-});
+for (const file of fs.readdirSync(path.join(ROOT, "events"))) {
+  if (file.endsWith(".js")) events[file.replace(".js", "")] = require(path.join(ROOT, "events", file));
+}
 
-const automicTimers = {};
-const botSentMessages = {};
-const startTime = Date.now();
-
+const automicTimers = {}, botSentMessages = {}, startTime = Date.now();
 let currentBotId = null;
 
 function writeBotStatus(online) {
   try {
-    fs.writeFileSync(STATUS_FILE, JSON.stringify({
-      online,
-      botId: currentBotId,
-      startedAt: new Date(startTime).toISOString(),
-      updatedAt: new Date().toISOString()
-    }, null, 2));
-  } catch (e) {
-    console.log("تعذر تحديث حالة البوت:", e.message);
-  }
+    fs.writeFileSync(STATUS_FILE, JSON.stringify({ online, botId: currentBotId, startedAt: new Date(startTime).toISOString(), updatedAt: new Date().toISOString() }, null, 2));
+  } catch {}
 }
-
 process.on("exit", () => writeBotStatus(false));
 
-function trackMsg(threadID, msgID) {
-  if (!threadID || !msgID) return;
-  if (!botSentMessages[threadID]) botSentMessages[threadID] = [];
-  botSentMessages[threadID].push(msgID);
-  if (botSentMessages[threadID].length > 60) botSentMessages[threadID].shift();
+function trackMsg(tid, mid) {
+  if (!tid || !mid) return;
+  (botSentMessages[tid] = botSentMessages[tid] || []).push(mid);
+  if (botSentMessages[tid].length > 60) botSentMessages[tid].shift();
 }
 
-function sendMessageAsync(api, message, threadID, replyToMessageID) {
+function sendMessageAsync(api, msg, tid, replyId) {
   return new Promise((resolve, reject) => {
-    let settled = false;
-    const timeout = setTimeout(
-      () => finish(new Error("انتهت مهلة إرسال الرسالة بعد 30 ثانية")),
-      30000
-    );
-
-    function finish(error, info) {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timeout);
-      if (error) reject(error);
-      else resolve(info);
-    }
-
+    let done = false;
+    const t = setTimeout(() => { if (!done) { done = true; reject(new Error("انتهت مهلة الإرسال")); } }, 30000);
+    const fin = (e, info) => { if (!done) { done = true; clearTimeout(t); e ? reject(e) : resolve(info); } };
     try {
-      const result = api.sendMessage(
-        message,
-        String(threadID),
-        replyToMessageID == null ? undefined : String(replyToMessageID)
-      );
-      Promise.resolve(result).then(
-        info => finish(null, info),
-        error => finish(error)
-      );
-    } catch (error) {
-      finish(error);
-    }
+      Promise.resolve(api.sendMessage(msg, String(tid), replyId == null ? undefined : String(replyId))).then(i => fin(null, i), e => fin(e));
+    } catch (e) { fin(e); }
   });
+}
+
+function createFlexibleFcaBridge(api) {
+  let ns = null;
+  try { if (typeof fcaLogin.createFcaClient === "function") ns = fcaLogin.createFcaClient(api); } catch {}
+
+  function invoke(cands, argsList) {
+    for (const fn of cands) {
+      if (typeof fn !== "function") continue;
+      return new Promise((resolve, reject) => {
+        let settled = false;
+        const done = (e, r) => { if (!settled) { settled = true; clearTimeout(tm); e ? reject(e) : resolve(r); } };
+        const tm = setTimeout(() => done(new Error("انتهت مهلة العملية")), 25000);
+        try {
+          const res = fn(...argsList, done);
+          if (res && typeof res.then === "function") res.then(r => done(null, r), done);
+          else if (fn.length <= argsList.length) done(null, res);
+        } catch (e) { done(e); }
+      });
+    }
+    return Promise.reject(new Error("الدالة غير متوفرة"));
+  }
+
+  async function getFriendRequestsCompat() {
+    const collected = [], seen = new Set();
+    const push = (it) => {
+      if (!it || typeof it !== "object") return;
+      const n = it.node && typeof it.node === "object" ? it.node : it;
+      const uid = String(n.userID || n.id || n.fbid || n.uid || it.userID || it.id || "").trim();
+      if (!/^[0-9]{5,25}$/.test(uid) || seen.has(uid)) return;
+      seen.add(uid);
+      collected.push({ userID: uid, name: String(n.name || n.userName || n.fullName || n.short_name || it.name || uid).trim() });
+    };
+    const fn = [api.getFriendRequest, api.getFriendRequests, api.getPendingFriends, ns?.friends?.getRequests, ns?.friends?.listRequests].find(f => typeof f === "function");
+    if (fn) {
+      try {
+        const res = await invoke([fn.bind(api)], []);
+        const arr = Array.isArray(res) ? res : (res?.requests || res?.data || []);
+        for (const row of arr) push(row);
+      } catch {}
+    }
+    if (!collected.length && typeof api.httpPost === "function") {
+      for (const payload of [
+        { fb_api_req_friendly_name: "FriendingCometFriendRequestsListQuery", variables: JSON.stringify({ count: 30, cursor: null }) },
+        { fb_api_req_friendly_name: "FriendingCometFriendRequestsTabQuery", variables: JSON.stringify({ count: 30 }) }
+      ]) {
+        try {
+          const raw = await new Promise((res, rej) => api.httpPost("https://www.facebook.com/api/graphql/", payload, (e, b) => e ? rej(e) : res(b)));
+          for (const line of String(raw || "").split("\n").map(s => s.trim()).filter(Boolean)) {
+            try {
+              const p = JSON.parse(line);
+              for (const edge of p?.data?.viewer?.friend_requests?.edges || p?.data?.viewer?.friending_possibilities?.edges || []) push(edge);
+            } catch {}
+          }
+          if (collected.length) break;
+        } catch {}
+      }
+    }
+    return collected;
+  }
+
+  return {
+    addUserCompat: (u, t) => invoke([
+      api.addUserToGroup?.bind(api), api.addUser?.bind(api),
+      api.gcmember ? (x, y, cb) => api.gcmember(y, x, cb) : null,
+      ns?.threads?.addUser ? (x, y, cb) => ns.threads.addUser(y, x, cb) : null
+    ], [String(u || "").trim(), String(t || "").trim()]),
+    removeUserCompat: (u, t) => invoke([
+      api.removeUserFromGroup?.bind(api), api.kickFromGroup?.bind(api),
+      ns?.threads?.removeUser ? (x, y, cb) => ns.threads.removeUser(y, x, cb) : null
+    ], [String(u || "").trim(), String(t || "").trim()]),
+    unsendCompat: async (m) => {
+      const mid = String(m || "").trim();
+      if (!mid) return false;
+      try { await invoke([api.unsendMessage?.bind(api), api.deleteMessage?.bind(api), ns?.messages?.unsend?.bind(ns.messages)], [mid]); return true; }
+      catch { return false; }
+    },
+    getFriendRequestsCompat,
+    acceptFriendRequestCompat: (u) => invoke([api.acceptFriendRequest?.bind(api), api.handleFriendRequest ? (x, cb) => api.handleFriendRequest(x, true, cb) : null], [String(u || "").trim()]),
+    deleteFriendRequestCompat: (u) => invoke([api.deleteFriendRequest?.bind(api), api.rejectFriendRequest?.bind(api), api.handleFriendRequest ? (x, cb) => api.handleFriendRequest(x, false, cb) : null], [String(u || "").trim()])
+  };
 }
 
 fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => {
-  if (err) {
-    writeBotStatus(false);
-    const loginErrorText = String(err?.message || err || "");
-    if (/checkpoint|too many sessions|multiple sessions|session limit|login.?blocked|temporarily blocked|rate.?limit|http\s*429|\b429\b|\b368\b/i.test(loginErrorText)) {
-      console.log("⛔ رفضت مكتبة FCA تسجيل الدخول أو طلب Facebook تحققًا/قيّد الجلسات. لم تتم أي محاولة دخول إضافية:", loginErrorText.slice(0, 240));
-    } else {
-      console.log("خطأ في تسجيل الدخول عبر @dongdev/fca-unofficial:", loginErrorText.slice(0, 240));
-    }
-    return;
-  }
+  if (err) { writeBotStatus(false); console.log("خطأ الدخول:", String(err?.message || err || "").slice(0, 220)); return; }
 
   const BOT_ID = api.getCurrentUserID();
   currentBotId = BOT_ID;
+  const fcaBridge = createFlexibleFcaBridge(api);
+  const botOwnMessageIds = new Set(), friendRequestStates = new Map(), devilSessions = new Map();
 
-  const threadTitleCache = new Map();
-  const groupControlStates = new Map();
+  const origSend = api.sendMessage.bind(api);
+  api.sendMessage = function (msg, tid, cb, replyId) {
+    const wrap = (e, info) => {
+      if (!e && info?.messageID) {
+        botOwnMessageIds.add(String(info.messageID));
+        if (botOwnMessageIds.size > 500) botOwnMessageIds.delete(botOwnMessageIds.values().next().value);
+        const s = devilSessions.get(String(tid || ""));
+        if (s && s.active && !s.awaitingLeave) {
+          s.consecutiveBotMessages = (s.consecutiveBotMessages || 0) + 1;
+          if (s.consecutiveBotMessages >= 3) scheduleDevilEscape(String(tid));
+        }
+      }
+      if (typeof cb === "function") cb(e, info);
+    };
+    const r = typeof cb === "function" ? origSend(msg, tid, wrap, replyId) : origSend(msg, tid, wrap, replyId);
+    if (r && typeof r.then === "function") return r.then(i => { if (i?.messageID) botOwnMessageIds.add(String(i.messageID)); return i; });
+    return r;
+  };
 
-  async function resolveGroupTitle(threadID, eventObj) {
-    const tid = String(threadID || "").trim();
-    if (!tid) return "";
+  function clearDevilSession(tid) {
+    const s = devilSessions.get(String(tid || ""));
+    if (!s) return;
+    s.active = false; s.awaitingLeave = false;
+    if (s.nextTimer) clearTimeout(s.nextTimer);
+    if (s.escapeTimer) clearTimeout(s.escapeTimer);
+    devilSessions.delete(String(tid || ""));
+  }
 
-    const directTitle = String(eventObj?.threadName || eventObj?.groupName || "").trim();
-    if (directTitle) {
-      threadTitleCache.set(tid, { name: directTitle, at: Date.now() });
-      return directTitle;
+  function scheduleDevilEscape(tid) {
+    const k = String(tid || ""), s = devilSessions.get(k);
+    if (!s || !s.active || s.awaitingLeave) return;
+    s.awaitingLeave = true;
+    if (s.nextTimer) clearTimeout(s.nextTimer);
+    s.escapeTimer = setTimeout(async () => {
+      try { await sendMessageAsync(api, "تم تسجيل هروبك 🤣🤣", k); } catch {}
+      try { await fcaBridge.removeUserCompat(BOT_ID, k); } catch {}
+      clearDevilSession(k);
+    }, 16 * 60 * 1000);
+  }
+
+  function startDevilLoop(tid, text, minSec, maxSec) {
+    const k = String(tid || "");
+    clearDevilSession(k);
+    const s = { active: true, awaitingLeave: false, text: String(text), minSec: Number(minSec), maxSec: Number(maxSec), consecutiveBotMessages: 0, nextTimer: null, escapeTimer: null };
+    devilSessions.set(k, s);
+    const tick = async () => {
+      const cur = devilSessions.get(k);
+      if (!cur || !cur.active || cur.awaitingLeave) return;
+      try { await sendMessageAsync(api, cur.text, k); } catch {}
+      const aft = devilSessions.get(k);
+      if (!aft || !aft.active || aft.awaitingLeave) return;
+      const delay = Math.min(aft.minSec, aft.maxSec) + Math.random() * Math.max(0.5, Math.abs(aft.maxSec - aft.minSec));
+      aft.nextTimer = setTimeout(tick, Math.round(delay * 1000));
+    };
+    tick();
+  }
+
+  // ===== نظام AddLock (مُعدّل على أساس بوت FELIX) =====
+  const ADD_TIMEOUT = 12000;
+  const INFO_TIMEOUT = 10000;
+  const RETRY_MIN = 3000;
+  const RETRY_MAX = 30000;
+
+  function readAddLockConfigFile() {
+    try {
+      if (!fs.existsSync(ADDLOCK_DATA_FILE)) return {};
+      const raw = fs.readFileSync(ADDLOCK_DATA_FILE, "utf8");
+      if (!raw.trim()) return {};
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+      return parsed;
+    } catch (error) {
+      console.log("ADDLOCK", `تعذر قراءة ملف AddLock: ${error.message}`);
+      return {};
     }
+  }
 
-    const cached = threadTitleCache.get(tid);
-    if (cached && Date.now() - cached.at < 120000) {
-      return cached.name;
+  if (!global._addLockConfigV3 || typeof global._addLockConfigV3 !== "object") {
+    global._addLockConfigV3 =
+      global._addLockConfig && typeof global._addLockConfig === "object"
+        ? global._addLockConfig
+        : readAddLockConfigFile();
+  }
+  global._addLockConfig = global._addLockConfigV3;
+
+  if (!global._addLockRuntimeV3) {
+    global._addLockRuntimeV3 = new Map();
+  }
+  global._addLockApiV3 = api || global._addLockApiV3 || null;
+
+  function loadAddLockConfig() {
+    return global._addLockConfigV3;
+  }
+
+  function saveAddLockConfig(cfg) {
+    global._addLockConfigV3 = cfg;
+    global._addLockConfig = cfg;
+    try {
+      fs.writeFileSync(ADDLOCK_DATA_FILE, JSON.stringify(cfg, null, 2), "utf8");
+    } catch (error) {
+      console.log("ADDLOCK", `فشل حفظ AddLock: ${error.message}`);
     }
-
     try {
       const d = loadData();
-      const knownGroup = Array.isArray(d?.botGroups)
-        ? d.botGroups.find(g => g && String(g.id) === tid && g.name)
-        : null;
-      if (knownGroup?.name) {
-        const name = String(knownGroup.name).trim();
-        threadTitleCache.set(tid, { name, at: Date.now() });
-        return name;
+      d.addLockGroups = cfg;
+      const enMap = {};
+      for (const [k, v] of Object.entries(cfg || {})) {
+        enMap[k] = Boolean(v?.enabled);
       }
+      d.addLockEnabled = enMap;
+      saveData(d);
     } catch {}
-
-    try {
-      const infos = await getThreadInfoSafe(api, [tid]);
-      const info = infos && infos[tid];
-      const fetchedName = String(info?.threadName || info?.name || "").trim();
-      if (fetchedName) {
-        threadTitleCache.set(tid, { name: fetchedName, at: Date.now() });
-        return fetchedName;
-      }
-    } catch {}
-
-    return "";
   }
 
-  async function extractCurrentAppState() {
-    const getter = typeof api.getAppState === "function"
-      ? api.getAppState.bind(api)
-      : (typeof api.getCookies === "function" ? api.getCookies.bind(api) : null);
+  function normalizeUID(value) {
+    if (value && typeof value === "object") {
+      value = value.id || value.userID || value.fbId || value.uid || "";
+    }
+    return String(value || "")
+      .trim()
+      .replace(/^["'<>\[\]()]+|["'<>\[\](),]+$/g, "");
+  }
 
-    if (!getter) {
-      return { ok: false, state: null, reason: "دالة استخراج الكوكيز غير متوفرة في الجلسة." };
+  function uniqueIDs(values) {
+    return [...new Set((Array.isArray(values) ? values : []).map(normalizeUID).filter(Boolean))];
+  }
+
+  function addLockErrorText(error) {
+    return String(error?.message || error?.error || error || "");
+  }
+
+  function runtimeFor(tid) {
+    const key = String(tid);
+    let state = global._addLockRuntimeV3.get(key);
+    if (!state) {
+      state = { running: false, timer: null, retryMs: RETRY_MIN, queue: 0, lastRun: 0 };
+      global._addLockRuntimeV3.set(key, state);
+    }
+    return state;
+  }
+
+  function normalizeGroup(data) {
+    if (!data || typeof data !== "object") {
+      return { enabled: false, accounts: [], links: [], pending: 0, lastEventAt: 0, lastSuccessAt: 0, retryAt: 0 };
+    }
+    let accounts = [];
+    if (Array.isArray(data.accounts)) accounts = uniqueIDs(data.accounts);
+    if (!accounts.length && Array.isArray(data.links)) accounts = uniqueIDs(data.links);
+    data.accounts = accounts;
+    data.links = accounts.slice();
+    data.enabled = Boolean(data.enabled);
+    data.pending = 0;
+    data.lastEventAt = Number(data.lastEventAt) || 0;
+    data.lastSuccessAt = Number(data.lastSuccessAt) || 0;
+    data.retryAt = Number(data.retryAt) || 0;
+    return data;
+  }
+
+  function normalizeAllConfig() {
+    const cfg = loadAddLockConfig();
+    let changed = false;
+    for (const tid of Object.keys(cfg)) {
+      const before = JSON.stringify(cfg[tid]);
+      cfg[tid] = normalizeGroup(cfg[tid]);
+      const after = JSON.stringify(cfg[tid]);
+      if (before !== after) changed = true;
+    }
+    if (changed) saveAddLockConfig(cfg);
+    return cfg;
+  }
+
+  function extractUID(raw) {
+    const s = String(raw || "")
+      .trim()
+      .replace(/^["'<>\[\]()]+|["'<>\[\](),]+$/g, "");
+
+    if (/^\d{8,20}$/.test(s)) return s;
+
+    const profile = s.match(
+      /(?:https?:\/\/)?(?:www\.)?facebook\.com\/profile\.php\?[^#]*?(?:^|&)id=(\d{8,20})(?:&|#|$)/i
+    );
+    if (profile?.[1]) return profile[1];
+
+    const queryID = s.match(/[?&]id=(\d{8,20})(?:[&#]|$)/i);
+    if (queryID?.[1]) return queryID[1];
+
+    const numericPath = s.match(/(?:https?:\/\/)?(?:www\.)?facebook\.com\/(\d{8,20})(?:[/?#]|$)/i);
+    if (numericPath?.[1]) return numericPath[1];
+
+    return null;
+  }
+
+  async function resolveFacebookUID(raw) {
+    const direct = extractUID(raw);
+    if (direct) return direct;
+
+    let input = String(raw || "")
+      .trim()
+      .replace(/^["'<>\[\]()]+|["'<>\[\](),]+$/g, "");
+
+    if (/^@?[a-zA-Z0-9._-]+$/.test(input)) {
+      input = `https://www.facebook.com/${input.replace(/^@/, "")}`;
+    }
+
+    const match = input.match(/(?:https?:\/\/)?(?:www\.)?facebook\.com\/([^/?#]+)/i);
+    if (!match) return null;
+
+    const username = match[1].replace(/^@/, "").trim();
+    if (
+      !username ||
+      ["profile.php", "groups", "pages", "events", "watch", "share", "sharer", "marketplace"].includes(
+        username.toLowerCase()
+      )
+    ) {
+      return null;
     }
 
     try {
-      const raw = await new Promise((resolve, reject) => {
-        if (getter.length >= 1) {
-          getter((e, res) => (e ? reject(e) : resolve(res)));
-        } else {
-          Promise.resolve(getter()).then(resolve, reject);
+      await humanDelay(600, 1500);
+      const response = await axios.get(
+        `https://www.facebook.com/${encodeURIComponent(username)}`,
+        {
+          headers: {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36"
+          },
+          timeout: 9000,
+          maxRedirects: 4
         }
-      });
-      if (!Array.isArray(raw) || !raw.length) {
-        return { ok: false, state: null, reason: "قائمة الكوكيز فارغة أو غير صالحة." };
-      }
-      return { ok: true, state: raw, reason: "" };
-    } catch (e) {
-      return { ok: false, state: null, reason: e?.message || String(e) };
-    }
-  }
-
-  let appStateRenewInterval = null;
-
-  async function renewAppStateCookies() {
-    const extracted = await extractCurrentAppState();
-    if (!extracted.ok || !extracted.state) {
-      return { ok: false, reason: extracted.reason || "تعذر استخراج الكوكيز." };
-    }
-
-    try {
-      const freshState = extracted.state;
-      fs.writeFileSync(SESSION_FILE, JSON.stringify(freshState, null, 2));
-
-      const netscapeLines = [
-        "# Netscape HTTP Cookie File",
-        "# Generated by FELIX AppState Renewer",
-        ...freshState
-          .filter(c => c && c.key)
-          .map(c => {
-            const domain = String(c.domain || ".facebook.com");
-            const flag = domain.startsWith(".") ? "TRUE" : "FALSE";
-            const cookiePath = String(c.path || "/");
-            const secure = c.secure ? "TRUE" : "FALSE";
-            const expiry = Number(c.expirationDate) > 0
-              ? Math.floor(Number(c.expirationDate))
-              : Math.floor(Date.now() / 1000) + 86400 * 30;
-            return `${domain}\t${flag}\t${cookiePath}\t${secure}\t${expiry}\t${c.key}\t${c.value ?? ""}`;
-          })
+      );
+      const html = String(response.data || "");
+      const patterns = [
+        /"userID"\s*:\s*"(\d+)"/i,
+        /"USER_ID"\s*:\s*"(\d+)"/i,
+        /"profile_id"\s*:\s*"(\d+)"/i,
+        /"entity_id"\s*:\s*"(\d+)"/i,
+        /"entity_id"\s*:\s*(\d+)/i
       ];
-      fs.writeFileSync(COOKIES_BACKUP_FILE, netscapeLines.join("\n") + "\n");
-
-      return { ok: true, count: freshState.length };
-    } catch (e) {
-      return { ok: false, reason: e?.message || String(e) };
-    }
-  }
-
-  function startAppStateAutoRenew() {
-    if (appStateRenewInterval) clearInterval(appStateRenewInterval);
-    appStateRenewInterval = setInterval(async () => {
-      const current = loadData();
-      if (!current.appstateAutoRenew) {
-        stopAppStateAutoRenew();
-        return;
+      for (const pattern of patterns) {
+        const found = html.match(pattern);
+        if (found?.[1]) return found[1];
       }
-      const res = await renewAppStateCookies();
-      if (res.ok) {
-        console.log(`🔄 تم تجديد الكوكيز (appState) تلقائياً (${res.count} عنصر).`);
-      } else {
-        console.log(`⚠️ تعذر التجديد التلقائي للكوكيز: ${res.reason}`);
-      }
-    }, 15 * 60 * 1000);
-  }
-
-  function stopAppStateAutoRenew() {
-    if (appStateRenewInterval) {
-      clearInterval(appStateRenewInterval);
-      appStateRenewInterval = null;
+    } catch (error) {
+      console.log("ADDLOCK", `تعذر حل الرابط ${input}: ${error.message}`);
     }
+
+    return null;
   }
 
-  async function setGroupNameCompat(newName, threadID) {
-    const cleanName = String(newName || "").trim();
-    const tid = String(threadID || "").trim();
-    if (!cleanName || !tid) throw new Error("اسم القروب أو المعرّف غير صحيح.");
-
-    const method = [api.gcname, api.setTitle, api.changeGroupName, api.setGroupName, api.setThreadName]
-      .find(fn => typeof fn === "function");
-    if (!method) throw new Error("دالة تغيير اسم القروب غير متاحة في FCA.");
-
+  function addLockAddUser(uid, tid) {
     return new Promise((resolve, reject) => {
-      let settled = false;
-      const done = (err, res) => {
-        if (settled) return;
-        settled = true;
+      let finished = false;
+      const timer = setTimeout(() => {
+        if (finished) return;
+        finished = true;
+        reject(new Error(`addUserToGroup timeout بعد ${ADD_TIMEOUT / 1000} ثانية`));
+      }, ADD_TIMEOUT);
+
+      const done = (error) => {
+        if (finished) return;
+        finished = true;
         clearTimeout(timer);
-        err ? reject(err) : resolve(res);
-      };
-      const timer = setTimeout(() => done(new Error("انتهت مهلة تغيير اسم القروب.")), 25000);
-      try {
-        const result = method.call(api, cleanName, tid, (err, res) => done(err, res));
-        if (result && typeof result.then === "function") result.then(r => done(null, r), done);
-        else if (method.length < 3) done(null, result);
-      } catch (e) {
-        done(e);
-      }
-    });
-  }
-
-  const messageActivity = createMessageActivity({
-    developerIds: config.DEV_IDS,
-    react: async (messageID, threadID) => {
-      if (typeof api.setMessageReactionMqtt !== "function") {
-        throw new Error("دالة التفاعل غير متاحة");
-      }
-      await api.setMessageReactionMqtt("❤️", messageID, threadID);
-    }
-  });
-
-  const fcaCompat = require("./fca-compat")(api);
-  console.log("[FCA COMPAT] Installed:", fcaCompat.installed.join(", ") || "native methods");
-
-  installThreadOperationGuard(api);
-
-  const nicknameCommand = commands["nick"];
-  if (nicknameCommand && typeof nicknameCommand.restoreProtection === "function") {
-    const savedNicknameProtections = loadData().nicknameProtections || {};
-    for (const [threadID, nickname] of Object.entries(savedNicknameProtections)) {
-      if (typeof nickname === "string" && nickname.trim()) {
-        nicknameCommand.restoreProtection(
-          api, String(threadID), nickname, loadData, automicTimers, config, BOT_ID
-        );
-      }
-    }
-  }
-  let reportedOnline = true;
-  writeBotStatus(true);
-
-  if (typeof api.on === "function") {
-    const restrictedEvents = ["checkpoint", "checkpoint_282", "checkpoint_956", "loginBlocked", "sessionExpired", "account_inactive"];
-    for (const eventName of restrictedEvents) {
-      api.on(eventName, details => {
-        reportedOnline = false;
-        writeBotStatus(false);
-        stopAppStateAutoRenew();
-        console.log(`[FCA SESSION] ${eventName}:`, String(details?.message || details?.reason || details || "requires account review").slice(0, 220));
-        for (const [timerKey, timerValue] of Object.entries(automicTimers)) {
-          if (["felix-atomic", "felix-engines"].includes(timerValue?.kind) && typeof timerValue.stop === "function") {
-            timerValue.stop();
-            delete automicTimers[timerKey];
-          }
-        }
-      });
-    }
-    api.on("rateLimit", details => {
-      console.log("[FCA SESSION] Rate limit reported; FELIX request queue will apply cooldown.", String(details?.message || details || "").slice(0, 160));
-    });
-  }
-  setInterval(() => writeBotStatus(reportedOnline), 5000);
-  console.log("✅ يعمل | ID:", BOT_ID);
-
-  installSendMessageCompat(api, trackMsg);
-
-  const hostingInfo = { platform: os.platform(), arch: os.arch(), node: process.version };
-
-  async function setNicknameCompat(nickname, threadID, userID) {
-    const method = [api.nickname, api.changeNickname, api.setNickname]
-      .find(fn => typeof fn === "function");
-    if (!method) throw new Error("دالة تغيير الكنية غير متاحة في FCA");
-    return new Promise((resolve, reject) => {
-      let settled = false;
-      let timeout = null;
-      const done = error => {
-        if (settled) return;
-        settled = true;
-        if (timeout) clearTimeout(timeout);
         if (error) reject(error);
         else resolve();
       };
-      timeout = setTimeout(() => done(new Error("انتهت مهلة تغيير الكنية بعد 30 ثانية")), 30000);
+
       try {
-        const result = method.call(api, nickname, String(threadID), String(userID), done);
-        if (result && typeof result.then === "function") result.then(() => done(), done);
-        else if (method.length < 4) done();
+        fcaBridge.addUserCompat(String(uid), String(tid)).then(() => done(null), done);
       } catch (error) {
         done(error);
       }
     });
   }
 
-  let nicknameCheckRunning = false;
-  let discoverGroupsRunning = false;
+  function addLockThreadInfo(tid) {
+    return new Promise((resolve, reject) => {
+      let finished = false;
+      const timer = setTimeout(() => {
+        if (finished) return;
+        finished = true;
+        reject(new Error(`getThreadInfo timeout بعد ${INFO_TIMEOUT / 1000} ثانية`));
+      }, INFO_TIMEOUT);
 
-  async function discoverBotGroups() {
-    if (discoverGroupsRunning) return false;
-    discoverGroupsRunning = true;
+      const done = (error, info) => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        if (error) reject(error);
+        else resolve(info || {});
+      };
+
+      try {
+        getThreadInfoSafe(api, [String(tid)]).then(
+          (res) => done(null, (res && res[String(tid)]) || {}),
+          done
+        );
+      } catch (error) {
+        done(error);
+      }
+    });
+  }
+
+  function getParticipantIDs(info) {
+    const list = info?.participantIDs || info?.participantIds || info?.participants;
+    if (!Array.isArray(list)) {
+      throw new Error("Messenger لم يرجع قائمة أعضاء صالحة");
+    }
+    return uniqueIDs(list);
+  }
+
+  async function isMemberConfirmed(tid, uid) {
     try {
-      const data = loadData();
-      data.botGroups = Array.isArray(data.botGroups) ? data.botGroups : [];
-      const known = new Map(data.botGroups.map(g => [String(g.id), g]));
-      let cursor = null;
+      const info = await addLockThreadInfo(tid);
+      const members = new Set(getParticipantIDs(info));
+      return members.has(String(uid));
+    } catch (_) {
+      return false;
+    }
+  }
 
-      for (let page = 0; page < 25; page++) {
-        const list = await getThreadListSafe(api, 100, cursor, ["INBOX", "ARCHIVED"]);
-        if (!Array.isArray(list) || !list.length) break;
+  function isAlreadyMember(error) {
+    return /already|already\s+(in|a)\s+group|exists|member|participant|موجود|مضاف|عضو/i.test(
+      addLockErrorText(error)
+    );
+  }
 
-        for (const thread of list) {
-          if (!thread || !thread.isGroup || !thread.threadID) continue;
-          const id = String(thread.threadID);
-          const name = thread.threadName || id;
-          known.set(id, { id, name });
-          threadTitleCache.set(id, { name, at: Date.now() });
+  function isGroupFull(error) {
+    return /full|maximum|limit|too many|capacity|member.?limit|ممتل|الحد/i.test(
+      addLockErrorText(error)
+    );
+  }
+
+  function removeConfirmedAccount(tid, uid) {
+    const cfg = loadAddLockConfig();
+    const key = String(tid);
+    const data = cfg[key];
+    if (!data) return false;
+
+    const target = String(uid);
+    const before = uniqueIDs(data.accounts);
+    const after = before.filter((id) => String(id) !== target);
+    if (before.length === after.length) return false;
+
+    data.accounts = after;
+    data.links = after.slice();
+    saveAddLockConfig(cfg);
+    return true;
+  }
+
+  function rotateFailedAccount(tid, uid) {
+    const cfg = loadAddLockConfig();
+    const key = String(tid);
+    const data = cfg[key];
+    if (!data) return;
+
+    const target = String(uid);
+    const list = uniqueIDs(data.accounts);
+    const rest = list.filter((id) => String(id) !== target);
+    if (rest.length !== list.length) {
+      rest.push(target);
+    }
+
+    data.accounts = rest;
+    data.links = rest.slice();
+    saveAddLockConfig(cfg);
+  }
+
+  function queueLeaveEvent(tid) {
+    const state = runtimeFor(tid);
+    state.queue = Math.max(0, Number(state.queue || 0)) + 1;
+    state.lastEventAt = Date.now();
+    return state.queue;
+  }
+
+  function consumeLeaveEvent(tid) {
+    const state = runtimeFor(tid);
+    state.queue = Math.max(0, Number(state.queue || 0) - 1);
+    return state.queue;
+  }
+
+  async function attemptAccount(tid, uid) {
+    const key = String(tid);
+    const candidate = String(uid);
+
+    try {
+      console.log("ADDLOCK", `⚡ محاولة إضافة ${candidate} إلى ${key}`);
+      await humanDelay(1800, 4200);
+      await addLockAddUser(candidate, key);
+      await humanDelay(1500, 3000);
+      const confirmed = await isMemberConfirmed(key, candidate);
+
+      if (confirmed) {
+        removeConfirmedAccount(key, candidate);
+        const cfg = loadAddLockConfig();
+        if (cfg[key]) {
+          cfg[key].lastSuccessAt = Date.now();
+          cfg[key].retryAt = 0;
         }
-
-        if (list.length < 100) break;
-        const next = Number(list[list.length - 1].timestamp);
-        if (!Number.isSafeInteger(next) || next <= 0 || next === cursor) break;
-        cursor = next;
+        saveAddLockConfig(cfg);
+        console.log("ADDLOCK", `✅ تمت إضافة ${candidate} وتأكيد وجوده في ${key}`);
+        return { status: "success", uid: candidate };
       }
 
-      data.botGroups = [...known.values()];
-      data.groupsUpdatedAt = new Date().toISOString();
-      saveData(data);
-      console.log("تم تحديث قروبات البوت:", data.botGroups.length);
-      return true;
-    } catch (e) {
-      console.log("تعذر اكتشاف القروبات:", e.message);
-      return false;
-    } finally {
-      discoverGroupsRunning = false;
+      console.log("ADDLOCK", `⚠️ تمت محاولة إضافة ${candidate} لكن لم يتم تأكيد العضوية`);
+      return { status: "uncertain", uid: candidate };
+    } catch (error) {
+      if (isAlreadyMember(error)) {
+        const confirmed = await isMemberConfirmed(key, candidate);
+        if (confirmed) {
+          removeConfirmedAccount(key, candidate);
+          console.log("ADDLOCK", `ℹ️ ${candidate} موجود بالفعل وتم تأكيده`);
+          return { status: "success-existing", uid: candidate };
+        }
+        return { status: "uncertain", uid: candidate };
+      }
+
+      if (isGroupFull(error)) {
+        console.log("ADDLOCK", `⛔ المجموعة ${key} ممتلئة`);
+        return { status: "full", uid: candidate };
+      }
+
+      console.log("ADDLOCK", `❌ فشل إضافة ${candidate}: ${addLockErrorText(error)}`);
+      return { status: "failed", uid: candidate, error };
     }
+  }
+
+  function scheduleAddLockRetry(tid) {
+    const key = String(tid);
+    const state = runtimeFor(key);
+    if (state.timer || state.queue <= 0) return;
+
+    const cfg = loadAddLockConfig();
+    const data = cfg[key];
+    if (!data?.enabled) return;
+
+    const baseWait = Math.max(RETRY_MIN, Math.min(RETRY_MAX, state.retryMs || RETRY_MIN));
+    const jitter = Math.floor(Math.random() * 1800);
+    const wait = baseWait + jitter;
+    state.retryMs = Math.min(RETRY_MAX, baseWait * 2);
+
+    state.timer = setTimeout(() => {
+      state.timer = null;
+      runAddLockWorker(key).catch(() => scheduleAddLockRetry(key));
+    }, wait);
+  }
+
+  async function runAddLockWorker(tid) {
+    const key = String(tid);
+    const state = runtimeFor(key);
+
+    if (state.running || isCoolingDown(api)) return;
+    state.running = true;
+    state.lastRun = Date.now();
+
+    try {
+      while (state.queue > 0) {
+        if (isCoolingDown(api)) {
+          scheduleAddLockRetry(key);
+          return;
+        }
+        const cfg = loadAddLockConfig();
+        const data = cfg[key];
+        if (!data?.enabled) return;
+        normalizeGroup(data);
+
+        const accounts = uniqueIDs(data.accounts);
+        if (!accounts.length) {
+          console.log("ADDLOCK", `⚠️ لا توجد حسابات في قائمة ${key}`);
+          scheduleAddLockRetry(key);
+          return;
+        }
+
+        let completed = false;
+
+        for (const candidate of accounts) {
+          const latest = loadAddLockConfig()[key];
+          if (!latest?.enabled) return;
+          if (!uniqueIDs(latest.accounts).includes(String(candidate))) continue;
+
+          const result = await attemptAccount(key, candidate);
+
+          if (result.status === "success" || result.status === "success-existing") {
+            consumeLeaveEvent(key);
+            state.retryMs = RETRY_MIN;
+            completed = true;
+            await humanDelay(2000, 4500);
+            break;
+          }
+
+          if (result.status === "failed") {
+            rotateFailedAccount(key, candidate);
+            await humanDelay(1200, 2600);
+            continue;
+          }
+
+          if (result.status === "uncertain" || result.status === "full") {
+            scheduleAddLockRetry(key);
+            return;
+          }
+        }
+
+        if (completed) continue;
+        scheduleAddLockRetry(key);
+        return;
+      }
+    } catch (error) {
+      console.log("ADDLOCK", `Worker error ${key}: ${addLockErrorText(error)}`);
+      scheduleAddLockRetry(key);
+    } finally {
+      state.running = false;
+    }
+  }
+
+  function parseAddLockCommand(args, currentTid) {
+    const first = String(args[0] || "").trim();
+
+    const explicit = first.match(/^(?:group|groupid|g)\s*:\s*(\d{8,30})$/i);
+    if (explicit) {
+      return {
+        targetTid: explicit[1],
+        values: args.slice(1),
+        activateOnly: args.length === 1
+      };
+    }
+
+    if (/^(?:group|groupid|g)$/i.test(first) && /^\d{8,30}$/.test(String(args[1] || ""))) {
+      return {
+        targetTid: String(args[1]),
+        values: args.slice(2),
+        activateOnly: args.length === 2
+      };
+    }
+
+    return {
+      targetTid: String(currentTid),
+      values: args.slice(),
+      activateOnly: false
+    };
+  }
+
+  const threadTitleCache = new Map(), groupControlStates = new Map();
+
+  async function resolveGroupTitle(tid, ev) {
+    const k = String(tid || "").trim(); if (!k) return "";
+    const dir = String(ev?.threadName || ev?.groupName || "").trim();
+    if (dir) { threadTitleCache.set(k, { name: dir, at: Date.now() }); return dir; }
+    const c = threadTitleCache.get(k); if (c && Date.now() - c.at < 120000) return c.name;
+    const known = (loadData()?.botGroups || []).find(g => g && String(g.id) === k && g.name);
+    if (known?.name) { const n = String(known.name).trim(); threadTitleCache.set(k, { name: n, at: Date.now() }); return n; }
+    try {
+      const fn = (await getThreadInfoSafe(api, [k]))?.[k]?.threadName;
+      if (fn) { threadTitleCache.set(k, { name: String(fn).trim(), at: Date.now() }); return String(fn).trim(); }
+    } catch {}
+    return "";
+  }
+
+  async function extractCurrentAppState() {
+    const g = typeof api.getAppState === "function" ? api.getAppState.bind(api) : (typeof api.getCookies === "function" ? api.getCookies.bind(api) : null);
+    if (!g) return { ok: false, state: null, reason: "دالة الكوكيز غير متوفرة" };
+    try {
+      const raw = await new Promise((res, rej) => g.length >= 1 ? g((e, r) => e ? rej(e) : res(r)) : Promise.resolve(g()).then(res, rej));
+      return Array.isArray(raw) && raw.length ? { ok: true, state: raw, reason: "" } : { ok: false, state: null, reason: "قائمة الكوكيز فارغة" };
+    } catch (e) { return { ok: false, state: null, reason: e?.message || String(e) }; }
+  }
+
+  let appStateRenewInterval = null;
+  async function renewAppStateCookies() {
+    const ex = await extractCurrentAppState();
+    if (!ex.ok || !ex.state) return { ok: false, reason: ex.reason };
+    try {
+      fs.writeFileSync(SESSION_FILE, JSON.stringify(ex.state, null, 2));
+      const lines = ["# Netscape HTTP Cookie File", ...ex.state.filter(c => c && c.key).map(c => {
+        const dom = String(c.domain || ".facebook.com");
+        return `${dom}\t${dom.startsWith(".") ? "TRUE" : "FALSE"}\t${c.path || "/"}\t${c.secure ? "TRUE" : "FALSE"}\t${Number(c.expirationDate) > 0 ? Math.floor(Number(c.expirationDate)) : Math.floor(Date.now() / 1000) + 2592000}\t${c.key}\t${c.value ?? ""}`;
+      })];
+      fs.writeFileSync(COOKIES_BACKUP_FILE, lines.join("\n") + "\n");
+      return { ok: true, count: ex.state.length };
+    } catch (e) { return { ok: false, reason: e?.message || String(e) }; }
+  }
+
+  function startAppStateAutoRenew() {
+    if (appStateRenewInterval) clearInterval(appStateRenewInterval);
+    appStateRenewInterval = setInterval(async () => {
+      if (!loadData().appstateAutoRenew) { stopAppStateAutoRenew(); return; }
+      const r = await renewAppStateCookies();
+      console.log(r.ok ? `🔄 تم تجديد الكوكيز (${r.count})` : `⚠️ تعذر التجديد: ${r.reason}`);
+    }, 900000);
+  }
+  function stopAppStateAutoRenew() { if (appStateRenewInterval) { clearInterval(appStateRenewInterval); appStateRenewInterval = null; } }
+
+  function invokeGroupOp(fns, argsList, errMsg) {
+    const m = fns.find(f => typeof f === "function");
+    if (!m) return Promise.reject(new Error(errMsg));
+    return new Promise((res, rej) => {
+      let s = false;
+      const done = (e, r) => { if (!s) { s = true; clearTimeout(t); e ? rej(e) : res(r); } };
+      const t = setTimeout(() => done(new Error("انتهت المهلة")), 25000);
+      try { const out = m.call(api, ...argsList, done); if (out && typeof out.then === "function") out.then(r => done(null, r), done); else if (m.length <= argsList.length) done(null, out); } catch (e) { done(e); }
+    });
+  }
+
+  const setGroupNameCompat = (n, tid) => invokeGroupOp([api.gcname, api.setTitle, api.changeGroupName, api.setGroupName, api.setThreadName], [String(n || "").trim(), String(tid || "").trim()], "تغيير الاسم غير متاح");
+  const setNicknameCompat = (nick, tid, uid) => invokeGroupOp([api.nickname, api.changeNickname, api.setNickname], [nick, String(tid), String(uid)], "تغيير الكنية غير متاح");
+
+  const messageActivity = createMessageActivity({
+    developerIds: config.DEV_IDS,
+    react: async (mid, tid) => { if (typeof api.setMessageReactionMqtt === "function") await api.setMessageReactionMqtt("❤️", mid, tid); }
+  });
+
+  installThreadOperationGuard(api);
+  const nickCmd = commands["nick"];
+  if (nickCmd && typeof nickCmd.restoreProtection === "function") {
+    for (const [tid, nk] of Object.entries(loadData().nicknameProtections || {})) {
+      if (typeof nk === "string" && nk.trim()) nickCmd.restoreProtection(api, String(tid), nk, loadData, automicTimers, config, BOT_ID);
+    }
+  }
+
+  let reportedOnline = true, nickRunning = false, discRunning = false, nameRunning = false, sessionErrorLogged = false;
+  const nameLastAttempt = new Map();
+  writeBotStatus(true);
+
+  if (typeof api.on === "function") {
+    for (const evName of ["checkpoint", "checkpoint_282", "checkpoint_956", "loginBlocked", "sessionExpired", "account_inactive"]) {
+      api.on(evName, () => { reportedOnline = false; writeBotStatus(false); stopAppStateAutoRenew(); });
+    }
+  }
+  setInterval(() => writeBotStatus(reportedOnline), 5000);
+  console.log("✅ يعمل | ID:", BOT_ID);
+  installSendMessageCompat(api, trackMsg);
+  const hostingInfo = { platform: os.platform(), arch: os.arch(), node: process.version };
+
+  async function discoverBotGroups() {
+    if (discRunning || isCoolingDown(api)) return false;
+    discRunning = true;
+    try {
+      const d = loadData(), known = new Map((d.botGroups || []).map(g => [String(g.id), g]));
+      let cur = null;
+      for (let p = 0; p < 25; p++) {
+        const list = await getThreadListSafe(api, 100, cur, ["INBOX", "ARCHIVED"]);
+        if (!Array.isArray(list) || !list.length) break;
+        for (const t of list) {
+          if (t?.isGroup && t?.threadID) { const id = String(t.threadID), name = t.threadName || id; known.set(id, { id, name }); threadTitleCache.set(id, { name, at: Date.now() }); }
+        }
+        if (list.length < 100) break;
+        const nxt = Number(list[list.length - 1].timestamp);
+        if (!Number.isSafeInteger(nxt) || nxt <= 0 || nxt === cur) break;
+        cur = nxt;
+        await humanDelay(600, 1400);
+      }
+      d.botGroups = [...known.values()]; d.groupsUpdatedAt = new Date().toISOString(); saveData(d);
+      return true;
+    } catch { return false; } finally { discRunning = false; }
   }
 
   async function checkBotNicknames() {
-    if (nicknameCheckRunning) return;
-    nicknameCheckRunning = true;
-
+    if (nickRunning || isCoolingDown(api) || isQuietHours()) return;
+    nickRunning = true;
     try {
-      let latest = {};
-      try {
-        latest = JSON.parse(fs.readFileSync(path.join(DATA_DIR, "config.json"), "utf8"));
-      } catch {}
-
-      const latestSession = latest.SESSIONS?.[SESSION_ID] || {};
-      const legacyConfig = SESSION_ID === "1" ? latest : {};
-
-      config.BOT_NICK = String(latestSession.BOT_NICK || latest.BOT_NICK || config.BOT_NICK);
-      config.DEV_NICK = String(latestSession.DEV_NICK || legacyConfig.DEV_NICK || config.DEV_NICK);
-      config.NICK_GUARD_ENABLED = (latestSession.NICK_GUARD_ENABLED ?? latest.NICK_GUARD_ENABLED) !== false;
-      config.DEV_NICK_GUARD_ENABLED = (
-        latestSession.DEV_NICK_GUARD_ENABLED ??
-        legacyConfig.DEV_NICK_GUARD_ENABLED
-      ) !== false;
-
-      const developerSettings = getSessionDeveloperSettings(latest);
-      config.DEV_ID = developerSettings.id;
-      config.DEV_IDS = developerSettings.ids;
+      let latest = {}; try { latest = JSON.parse(fs.readFileSync(path.join(DATA_DIR, "config.json"), "utf8")); } catch {}
+      const s = latest.SESSIONS?.[SESSION_ID] || {}, leg = SESSION_ID === "1" ? latest : {};
+      config.BOT_NICK = String(s.BOT_NICK || latest.BOT_NICK || config.BOT_NICK);
+      config.DEV_NICK = String(s.DEV_NICK || leg.DEV_NICK || config.DEV_NICK);
+      config.NICK_GUARD_ENABLED = (s.NICK_GUARD_ENABLED ?? latest.NICK_GUARD_ENABLED) !== false;
+      config.DEV_NICK_GUARD_ENABLED = (s.DEV_NICK_GUARD_ENABLED ?? leg.DEV_NICK_GUARD_ENABLED) !== false;
+      const ds = getSessionDeveloperSettings(latest); config.DEV_ID = ds.id; config.DEV_IDS = ds.ids;
 
       const targets = [
-        ...(config.NICK_GUARD_ENABLED
-          ? [{ id: String(BOT_ID), nickname: config.BOT_NICK, label: "البوت" }]
-          : []),
-        ...(config.DEV_NICK_GUARD_ENABLED
-          ? config.DEV_IDS
-              .filter(id => id !== String(BOT_ID))
-              .map(id => ({ id, nickname: config.DEV_NICK, label: "المطور" }))
-          : [])
-      ].filter(target => target.nickname && target.nickname.trim());
-
+        ...(config.NICK_GUARD_ENABLED ? [{ id: String(BOT_ID), nickname: config.BOT_NICK, label: "البوت" }] : []),
+        ...(config.DEV_NICK_GUARD_ENABLED ? config.DEV_IDS.filter(id => id !== String(BOT_ID)).map(id => ({ id, nickname: config.DEV_NICK, label: "المطور" })) : [])
+      ].filter(t => t.nickname?.trim());
       if (!targets.length) return;
 
-      const data = loadData();
-      const ids = [...new Set([
-        ...(Array.isArray(data.botGroups)
-          ? data.botGroups.map(g => g && g.id)
-          : []),
-        ...Object.keys(data.protected || {}),
-        ...Object.keys(data.nicknameProtections || {})
-      ].map(id => String(id || "")).filter(Boolean))];
-
+      const d = loadData();
+      const ids = [...new Set([...(d.botGroups || []).map(g => g?.id), ...Object.keys(d.protected || {}), ...Object.keys(d.nicknameProtections || {})].map(x => String(x || "")).filter(Boolean))];
       for (let i = 0; i < ids.length; i += 20) {
         const batch = ids.slice(i, i + 20);
-        let infos;
-
-        try {
-          infos = await getThreadInfoSafe(api, batch);
-        } catch (e) {
-          console.log("تعذر فحص القروبات:", e.message);
-          if (isCoolingDown(api)) break;
-          continue;
-        }
-
+        let infos; try { infos = await getThreadInfoSafe(api, batch); } catch { if (isCoolingDown(api)) break; continue; }
         for (const id of batch) {
-          const info = infos && infos[id];
-          if (!info) continue;
-
-          const nicknames = info.nicknames || info.customNicknames || {};
-          const groupNickname = loadData().nicknameProtections?.[id];
-          for (const target of targets) {
-            if (target.label === "المطور" && typeof groupNickname === "string" && groupNickname.trim()) {
-              continue;
-            }
-
-            const current = nicknames[target.id] || "";
-            if (current !== target.nickname) {
-              try {
-                await setNicknameCompat(target.nickname, id, target.id);
-                console.log("تم استرجاع كنية " + target.label + " في:", id);
-                await new Promise(resolve => setTimeout(resolve, 250));
-              } catch (e) {
-                console.log("تعذر استرجاع كنية " + target.label + ":", e.message);
-              }
+          const info = infos?.[id]; if (!info) continue;
+          const nicks = info.nicknames || info.customNicknames || {}, grpNick = loadData().nicknameProtections?.[id];
+          for (const tg of targets) {
+            if (tg.label === "المطور" && typeof grpNick === "string" && grpNick.trim()) continue;
+            if ((nicks[tg.id] || "") !== tg.nickname) {
+              try { await setNicknameCompat(tg.nickname, id, tg.id); await humanDelay(1400, 3200); } catch {}
             }
           }
         }
       }
-    } finally {
-      nicknameCheckRunning = false;
-    }
+    } finally { nickRunning = false; }
   }
 
-  let groupNameCheckRunning = false;
-  const groupNameLastAttempt = new Map();
-
   async function checkSavedGroupNames() {
-    if (groupNameCheckRunning) return;
-    groupNameCheckRunning = true;
-
+    if (nameRunning || isCoolingDown(api) || isQuietHours()) return;
+    nameRunning = true;
     try {
-      const data = loadData();
-      const saved = data.savedGroupNames || {};
-      const ids = Object.keys(saved).filter(id =>
-        typeof saved[id] === "string" && saved[id].trim()
-      );
-
+      const saved = loadData().savedGroupNames || {};
+      const ids = Object.keys(saved).filter(id => typeof saved[id] === "string" && saved[id].trim());
       for (let i = 0; i < ids.length; i += 20) {
         const batch = ids.slice(i, i + 20);
-        let infos;
-
-        try {
-          infos = await getThreadInfoSafe(api, batch);
-        } catch (e) {
-          if (isCoolingDown(api)) {
-            console.log("[GROUP NAME GUARD] Cooldown active; remaining batches skipped.");
-            break;
-          }
-          continue;
-        }
-
+        let infos; try { infos = await getThreadInfoSafe(api, batch); } catch { if (isCoolingDown(api)) break; continue; }
         for (const id of batch) {
-          const latest = loadData().savedGroupNames || {};
-          const wanted = latest[id];
-          if (typeof wanted !== "string" || !wanted.trim()) continue;
-
-          const info = infos && infos[id];
-          if (!info) continue;
-
-          const current = info.threadName || info.name || "";
-          if (current === wanted) continue;
-
-          const now = Date.now();
-          const last = groupNameLastAttempt.get(id) || 0;
-          if (now - last < 30000) continue;
-
-          groupNameLastAttempt.set(id, now);
-          try {
-            await setGroupNameCompat(wanted, id);
-          } catch {}
+          const wanted = loadData().savedGroupNames?.[id], info = infos?.[id];
+          if (!wanted || !info || (info.threadName || info.name || "") === wanted) continue;
+          if (Date.now() - (nameLastAttempt.get(id) || 0) < 30000) continue;
+          nameLastAttempt.set(id, Date.now());
+          try { await setGroupNameCompat(wanted, id); await humanDelay(1200, 2800); } catch {}
         }
       }
-    } catch (e) {
-      console.log("خطأ في مراقبة أسماء المجموعات:", e.message);
-    } finally {
-      groupNameCheckRunning = false;
-    }
+    } finally { nameRunning = false; }
   }
 
   discoverBotGroups().then(checkBotNicknames);
-  setInterval(checkBotNicknames, 7000);
+  setInterval(checkBotNicknames, 12000);
   checkSavedGroupNames();
-  setInterval(checkSavedGroupNames, 30000);
+  setInterval(checkSavedGroupNames, 35000);
   setInterval(discoverBotGroups, 300000);
-
-  let sessionErrorLogged = false;
-  try {
-    if (typeof api.setOptions === "function") api.setOptions({ listenEvents: true });
-  } catch (eventOptionsError) {
-    console.log("تعذر تفعيل أحداث المجموعة:", eventOptionsError?.message || eventOptionsError);
-  }
+  try { if (typeof api.setOptions === "function") api.setOptions({ listenEvents: true }); } catch {}
 
   api.listenMqtt(async (err, event) => {
     if (err) {
-      const errorText = String(err?.message || err || "");
-      console.log("FELIX MQTT ERROR:", errorText);
-      if (/checkpoint|logged.?out|login required|invalid app.?state|session.{0,20}(expired|invalid)|authentication|not authenticated|too many sessions|multiple sessions|session limit|rate.?limit|temporarily blocked|http\s*429|\b429\b|\b368\b|\b1545012\b/i.test(errorText)) {
-        reportedOnline = false;
-        writeBotStatus(false);
-        stopAppStateAutoRenew();
-        for (const [timerKey, timerValue] of Object.entries(automicTimers)) {
-          if (["felix-atomic", "felix-engines"].includes(timerValue?.kind) && typeof timerValue.stop === "function") {
-            timerValue.stop();
-            delete automicTimers[timerKey];
-          }
-        }
-        if (!sessionErrorLogged) {
-          sessionErrorLogged = true;
-          console.log("⚠️ يبدو أن جلسة الحساب انتهت أو رُفضت. لن أبدأ تسجيل دخول جديدًا تلقائيًا؛ افحص جلسة الحساب من تطبيق Facebook الرسمي قبل أي محاولة أخرى.");
-        }
-        const restrictionDetected = /checkpoint|too many sessions|multiple sessions|session limit|rate.?limit|temporarily blocked|http\s*429|\b429\b|\b368\b|\b1545012\b/i.test(errorText);
-        if (restrictionDetected) {
-          console.log("⛔ تم إيقاف إعادة تسجيل الدخول التلقائية احترامًا لتقييد الحساب. افحص حالة الحساب من تطبيق Facebook الرسمي قبل أي محاولة جديدة.");
-          return;
-        }
+      const txt = String(err?.message || err || "");
+      if (/checkpoint|logged.?out|login required|invalid app.?state|session.{0,20}(expired|invalid)|authentication|not authenticated|too many sessions|multiple sessions|session limit|rate.?limit|temporarily blocked|http\s*429|\b429\b|\b368\b|\b1545012\b/i.test(txt)) {
+        reportedOnline = false; writeBotStatus(false); stopAppStateAutoRenew();
+        if (!sessionErrorLogged) { sessionErrorLogged = true; console.log("⚠️ انتهت أو قُيّدت جلسة الحساب."); }
       }
       return;
     }
     if (!event) return;
+    if (["account_inactive", "stop_listen"].includes(String(event.type || ""))) { reportedOnline = false; writeBotStatus(false); stopAppStateAutoRenew(); return; }
+    reportedOnline = true; sessionErrorLogged = false;
+    try { stats.recordMessage(event); } catch {}
 
-    if (["account_inactive", "stop_listen"].includes(String(event.type || ""))) {
-      reportedOnline = false;
-      writeBotStatus(false);
-      stopAppStateAutoRenew();
-      console.log("[FCA SESSION] Listener stopped or account inactive:", String(event.reason || event.error?.message || event.error || event.type).slice(0, 220));
-      for (const [timerKey, timerValue] of Object.entries(automicTimers)) {
-        if (["felix-atomic", "felix-engines"].includes(timerValue?.kind) && typeof timerValue.stop === "function") {
-          timerValue.stop();
-          delete automicTimers[timerKey];
-        }
+    if (["message_reaction", "messageReactionAdd"].includes(String(event.type || ""))) {
+      const emo = String(event.reaction || event.logMessageData?.reaction || "").trim();
+      const mid = String(event.messageID || "").trim(), rid = String(event.userID || event.senderID || "").trim();
+      if ((emo === "🪽" || emo === "💠") && mid && rid !== String(BOT_ID)) {
+        const isMine = botOwnMessageIds.has(mid) || (botSentMessages[String(event.threadID || "")] || []).includes(mid);
+        if (isMine) { await humanDelay(350, 950); await fcaBridge.unsendCompat(mid); botOwnMessageIds.delete(mid); }
       }
       return;
     }
 
-    reportedOnline = true;
-    sessionErrorLogged = false;
+    const evTid = String(event.threadID || "");
+    if (evTid && loadData().mutedGroups?.[evTid] === true) return;
 
-    try { stats.recordMessage(event); }
-    catch (e) { console.log("خطأ في تسجيل الإحصائيات:", e.message); }
+    const evType = String(event.logMessageType || event.type || "");
+    const isLeaveEvent =
+      evType === "log:unsubscribe" ||
+      evType === "log:thread-remove-members" ||
+      (evType === "event" && (event?.logMessageType === "log:unsubscribe" || event?.logMessageType === "log:thread-remove-members"));
 
-    const eventThreadID = String(event.threadID || "");
-    if (eventThreadID) {
-      const currentData = loadData();
-      if (currentData.mutedGroups?.[eventThreadID] === true) return;
+    if (isLeaveEvent && evTid) {
+      const cfg = loadAddLockConfig();
+      const data = cfg[evTid];
+      if (data?.enabled) {
+        normalizeGroup(data);
+        const logData = event?.logMessageData || {};
+        const left = normalizeUID(
+          logData.leftParticipantFbId ||
+          logData.removedParticipantFbId ||
+          (Array.isArray(logData.removed_participants) ? logData.removed_participants[0] : null) ||
+          (Array.isArray(logData.participants) ? logData.participants[0] : null)
+        );
+        console.log("ADDLOCK", `🚪 مغادرة ${left || "عضو"} من ${evTid}`);
+        queueLeaveEvent(evTid);
+        runAddLockWorker(evTid).catch((error) => {
+          console.log("ADDLOCK", `Worker بعد المغادرة ${evTid}: ${addLockErrorText(error)}`);
+          scheduleAddLockRetry(evTid);
+        });
+      }
     }
 
-    const addedParticipants = event.logMessageData?.addedParticipants;
-    const botWasAdded = event.logMessageType === "log:subscribe" &&
-      Array.isArray(addedParticipants) &&
-      addedParticipants.some(person => String(
-        person?.userFbId ?? person?.userID ?? person?.id ?? ""
-      ) === String(BOT_ID));
+    if (["message", "message_reply"].includes(event.type) && evTid) {
+      const snd = String(event.senderID || "");
+      if (snd && snd !== String(BOT_ID)) { const ds = devilSessions.get(evTid); if (ds?.active) ds.consecutiveBotMessages = 0; }
+    }
 
-    if (botWasAdded) {
-      try {
-        if (typeof events.join === "function") {
-          events.join(api, event, config, loadData, saveData, automicTimers, BOT_ID, startTime);
-        }
-      } catch (eventError) {
-        console.log("FELIX JOIN HANDLER ERROR:", eventError?.message || eventError);
-      }
+    const botAdded = event.logMessageType === "log:subscribe" && Array.isArray(event.logMessageData?.addedParticipants) &&
+      event.logMessageData.addedParticipants.some(p => String(p?.userFbId ?? p?.userID ?? p?.id ?? "") === String(BOT_ID));
+    if (botAdded && typeof events.join === "function") {
+      try { events.join(api, event, config, loadData, saveData, automicTimers, BOT_ID, startTime); } catch {}
     } else {
-      for (const e in events) {
-        try {
-          events[e](api, event, config, loadData, saveData, automicTimers, BOT_ID, startTime);
-        } catch (eventError) {
-          console.log(
-            `FELIX EVENT HANDLER ERROR [${e}]:`,
-            eventError?.message || eventError
-          );
-        }
-      }
+      for (const e in events) { try { events[e](api, event, config, loadData, saveData, automicTimers, BOT_ID, startTime); } catch {} }
     }
 
     if (["message", "message_reply"].includes(event.type)) {
-      try {
-        await messageActivity.record(event, (threadID, messageEvent) => {
-          const sender = String(messageEvent.senderID || "");
-          if (!sender || sender === String(BOT_ID)) return false;
-          if (messageEvent.isGroup === false) return false;
-          return threadID !== sender;
-        });
-      } catch (activityError) {
-        console.log("خطأ في عداد رسائل المجموعة:", activityError?.message || activityError);
-      }
+      try { await messageActivity.record(event, (tid, me) => { const s = String(me.senderID || ""); return Boolean(s && s !== String(BOT_ID) && me.isGroup !== false && tid !== s); }); } catch {}
     }
-
     if (!event.body || !["message", "message_reply"].includes(event.type)) return;
 
-    const data = loadData() || {};
-    const PREFIX = data.prefix || "/";
+    const data = loadData() || {}, PREFIX = data.prefix || "/", senderID = String(event.senderID || "");
     let body = String(event.body).trim();
-    const senderID = String(event.senderID || "");
 
-    const replyTexts = Array.isArray(data.autoReplyMessages) ? data.autoReplyMessages.filter(value => typeof value === "string" && value.trim()) : [];
-    if (
-      senderID !== String(BOT_ID) &&
-      data.autoReplyEnabled?.[String(event.threadID)] === true &&
-      replyTexts.length
-    ) {
-      const selectedReply = replyTexts[Math.floor(Math.random() * replyTexts.length)];
-      try {
-        await sendMessageAsync(api, selectedReply, event.threadID, event.messageID);
-      } catch (autoReplyError) {
-        console.log("FELIX AUTO-REPLY ERROR:", autoReplyError?.message || autoReplyError);
-      }
+    if (senderID !== String(BOT_ID) && data.autoReplyEnabled?.[evTid] === true && Array.isArray(data.autoReplyMessages)) {
+      const pool = data.autoReplyMessages.filter(v => typeof v === "string" && v.trim());
+      if (pool.length) { try { await humanDelay(700, 1800); await sendMessageAsync(api, pool[Math.floor(Math.random() * pool.length)], event.threadID, event.messageID); } catch {} }
     }
 
-    let liveConfig = {};
-    try {
-      liveConfig = JSON.parse(
-        fs.readFileSync(path.join(DATA_DIR, "config.json"), "utf8")
-      );
-    } catch {
-      liveConfig = config;
-    }
+    let liveCfg = config;
+    try { liveCfg = JSON.parse(fs.readFileSync(path.join(DATA_DIR, "config.json"), "utf8")); } catch {}
+    const devIds = getSessionDeveloperSettings(liveCfg).ids;
+    const isDeveloper = devIds.includes(senderID);
+    const owners = [...new Set([...devIds, ...(data.owners || []).map(String)])], isOwner = isDeveloper || owners.includes(senderID);
+    const admins = [...new Set([...owners, ...(data.admins || []).map(String)])], isAdmin = isOwner || admins.includes(senderID);
 
-    const developerIds = getSessionDeveloperSettings(liveConfig).ids;
-    const isDeveloper = developerIds.includes(senderID);
-    const owners = [...new Set([...developerIds, ...(Array.isArray(data.owners) ? data.owners : []).map(String)])];
-    const isOwner = isDeveloper || owners.includes(senderID);
-    const admins = [...new Set([...owners, ...(Array.isArray(data.admins) ? data.admins : []).map(String)])];
-    const isAdmin = isOwner || admins.includes(senderID);
-
-    // الرد عند قول: يافليكس (مقتصر على المطور والمالك والأدمن المضافين عبر addadminbot)
     if (senderID !== String(BOT_ID) && isAdmin && /^(?:\/|!)?يافليكس$/i.test(body)) {
-      try {
-        await sendMessageAsync(api, "نعم ياربي", event.threadID, event.messageID);
-      } catch (e) {
-        console.log("تعذر الرد على يافليكس:", e.message);
-      }
+      try { await humanDelay(500, 1200); await sendMessageAsync(api, "نعم ياربي", event.threadID, event.messageID); } catch {}
       return;
     }
 
-    // رسائل المطور الخاصة
-    const developerIdsForReactions = new Set(
-      [...(Array.isArray(config.DEV_IDS) ? config.DEV_IDS : []), config.DEV_ID]
-        .filter(Boolean)
-        .map(String)
-    );
-
-    if (developerIdsForReactions.has(senderID)) {
-      if (body === "._.") {
-        try {
-          await sendMessageAsync(
-            api,
-            "نحبك يا خالقي",
-            event.threadID
-          );
-        } catch (e) {
-          console.log("تعذر إرسال رسالة المطور:", e.message);
-        }
-        return;
-      }
-
-      if (body === "مح") {
-        try {
-          if (!event.messageID) {
-            console.log("تعذر التفاعل: معرّف الرسالة غير موجود.");
-            return;
-          }
-
-          if (typeof api.setMessageReactionMqtt !== "function") {
-            console.log("دالة التفاعل غير متاحة في API.");
-            return;
-          }
-
-          await api.setMessageReactionMqtt(
-            "❤️",
-            String(event.messageID),
-            String(event.threadID)
-          );
-        } catch (e) {
-          console.log("تعذر وضع تفاعل المطور:", e.message);
-        }
+    if (new Set([...(config.DEV_IDS || []), config.DEV_ID].filter(Boolean).map(String)).has(senderID)) {
+      if (body === "._.") { try { await humanDelay(500, 1200); await sendMessageAsync(api, "نحبك يا خالقي", event.threadID); } catch {} return; }
+      if (body === "مح" && event.messageID && typeof api.setMessageReactionMqtt === "function") {
+        try { await api.setMessageReactionMqtt("❤️", String(event.messageID), String(event.threadID)); } catch {}
         return;
       }
     }
 
-    // استجابة البوت للأدمن/المالك/المطور عند بدء الرسالة باسم المجموعة متبوعاً بالأمر
+    const normTxt = (t) => String(t || "").replace(/[\u064B-\u065F\u0670]/g, "").replace(/\s+/g, " ").trim().toLowerCase();
     if (isAdmin && event.threadID) {
-      const groupTitle = await resolveGroupTitle(event.threadID, event);
-      if (groupTitle && body.toLowerCase().startsWith(groupTitle.toLowerCase())) {
-        const afterGroupTitle = body.slice(groupTitle.length).trim();
-        if (afterGroupTitle) {
-          body = afterGroupTitle.startsWith(PREFIX)
-            ? afterGroupTitle
-            : `${PREFIX}${afterGroupTitle}`;
-        }
+      const grpTitle = await resolveGroupTitle(event.threadID, event), nt = normTxt(grpTitle), nb = normTxt(body);
+      if (nt && nb.startsWith(nt)) {
+        const after = body.replace(/\s+/g, " ").trim().slice(grpTitle.replace(/\s+/g, " ").trim().length).trim();
+        if (after) body = after.startsWith(PREFIX) ? after : `${PREFIX}${after}`;
       }
     }
 
-    const builtInNewCmds = ["penterest", "مدة", "appstate", "groups", "cockis", "addadminbot", "adminbot", "nickbot", "orders"];
-    const builtInNewRegex = new RegExp(`^(${builtInNewCmds.join("|")})(\\s|$)`, "i");
-
+    const builtIn = ["penterest", "مدة", "appstate", "groups", "cockis", "addadminbot", "adminbot", "nickbot", "orders", "addlock", "devil", "طلبات"];
+    const rxBuiltIn = new RegExp(`^(?:\\/|!)?(?:طلبات\\s+صداقة|${builtIn.join("|")})(\\s|$)`, "i");
     let cmd = null, args = [];
 
-    if (body.startsWith(PREFIX)) {
-      args = body.slice(PREFIX.length).trim().split(/\s+/);
-      cmd = args[0].toLowerCase();
-    } else if (builtInNewRegex.test(body)) {
-      args = body.trim().split(/\s+/);
-      cmd = args[0].toLowerCase();
+    if (/^(?:\/|!)?طلبات\s+صداقة(\s|$)/i.test(body)) {
+      const rest = body.replace(/^(?:\/|!)?طلبات\s+صداقة\s*/i, "").trim();
+      cmd = "طلبات"; args = rest ? ["طلبات", ...rest.split(/\s+/)] : ["طلبات"]; args.rawText = rest;
+    } else if (body.startsWith(PREFIX)) {
+      args = body.slice(PREFIX.length).trim().split(/\s+/); cmd = args[0].toLowerCase();
+    } else if (rxBuiltIn.test(body)) {
+      args = body.replace(/^(?:\/|!)/, "").trim().split(/\s+/); cmd = args[0].toLowerCase();
     } else if (data.freePrefix) {
-      args = body.trim().split(/\s+/);
-      cmd = args[0].toLowerCase();
+      args = body.trim().split(/\s+/); cmd = args[0].toLowerCase();
+    }
+    if (!cmd) return;
+    if (args.rawText === undefined) {
+      const line = body.startsWith(PREFIX) ? body.slice(PREFIX.length) : body.replace(/^(?:\/|!)/, "");
+      args.rawText = line.match(/^\s*\S+(?:\s+([\s\S]*))?$/)?.[1] || "";
     }
 
-    const rawCommandLine = body.startsWith(PREFIX)
-      ? body.slice(PREFIX.length)
-      : body;
-    const rawCommandMatch = rawCommandLine.match(/^\s*\S+(?:\s+([\s\S]*))?$/);
-    args.rawText = rawCommandMatch ? (rawCommandMatch[1] || "") : "";
-
-    if (!cmd) return;
-
-    // ===== الأوامر المدمجة الجديدة =====
-    if (builtInNewCmds.includes(cmd) && !commands[cmd]) {
-      const publicMode = data.publicMode === true;
-      if (!["مدة", "penterest", "orders"].includes(cmd) && !canExecuteCommand({ cmd, isDeveloper, isOwner, isAdmin, publicMode })) {
-        stats.recordUnauthorized(cmd);
-        return;
-      }
-
+    if (builtIn.includes(cmd) && !commands[cmd]) {
+      const pub = data.publicMode === true;
+      if (!["مدة", "penterest", "orders"].includes(cmd) && !canExecuteCommand({ cmd, isDeveloper, isOwner, isAdmin, publicMode: pub })) { stats.recordUnauthorized(cmd); return; }
       stats.recordCommand(cmd, senderID, event.threadID);
 
       if (cmd === "مدة") {
-        const devDisplay = (developerIds.length ? developerIds : [config.DEV_ID]).filter(Boolean).join(", ") || "غير محدد";
-        const statusMessage = [
-          "𝗙𝗘𝗟𝗜𝗫 𝗦𝗧𝗔𝗧𝗨𝗦",
-          `𝗨𝗣𝗧𝗜𝗠𝗘: ${formatUptime(Date.now() - startTime)}`,
-          `𝗥𝗔𝗠: ${formatRamUsage()}`,
-          `𝗡𝗢𝗗𝗘.𝗝𝗦: ${process.version}`,
-          `𝗣𝗥𝗘𝗙𝗜𝗫: ${PREFIX}`,
-          `𝗜𝗗 𝗕𝗢𝗧: ${BOT_ID || "غير متاح"}`,
-          `𝗜𝗗 𝗗𝗘𝗩𝗘𝗟𝗢𝗣𝗘𝗥: ${devDisplay}`
-        ].join("\n");
-
-        await sendMessageAsync(api, statusMessage, event.threadID, event.messageID).catch(() => {});
+        await sendMessageAsync(api, ["𝗙𝗘𝗟𝗜𝗫 𝗦𝗧𝗔𝗧𝗨𝗦", `𝗨𝗣𝗧𝗜𝗠𝗘: ${formatUptime(Date.now() - startTime)}`, `𝗥𝗔𝗠: ${formatRamUsage()}`, `𝗡𝗢𝗗𝗘.𝗝𝗦: ${process.version}`, `𝗣𝗥𝗘𝗙𝗜𝗫: ${PREFIX}`, `𝗜𝗗 𝗕𝗢𝗧: ${BOT_ID || "غير متاح"}`, `𝗜𝗗 𝗗𝗘𝗩𝗘𝗟𝗢𝗣𝗘𝗥: ${(devIds.length ? devIds : [config.DEV_ID]).filter(Boolean).join(", ") || "غير محدد"}`].join("\n"), event.threadID, event.messageID).catch(() => {});
         return;
       }
 
       if (cmd === "appstate") {
-        if (!isDeveloper) {
-          await sendMessageAsync(api, "⛔ هذا الأمر مخصص للمطور فقط.", event.threadID, event.messageID).catch(() => {});
-          return;
-        }
-
-        const subAction = String(args[1] || "").trim().toLowerCase();
-        if (subAction === "تجديد") {
-          const mode = String(args[2] || "").trim().toLowerCase();
+        if (!isDeveloper) { await sendMessageAsync(api, "⛔ للمطور فقط.", event.threadID, event.messageID).catch(() => {}); return; }
+        const mode = String(args[2] || "").toLowerCase();
+        if (String(args[1] || "").toLowerCase() === "تجديد") {
           if (["تشغيل", "on", "start"].includes(mode)) {
-            const latestData = loadData();
-            latestData.appstateAutoRenew = true;
-            saveData(latestData);
-            const firstRenew = await renewAppStateCookies();
-            startAppStateAutoRenew();
-            const extraNote = firstRenew.ok
-              ? `✅ تم تفعيل تجديد الكوكيز (appState) وتحديثها الآن (${firstRenew.count} عنصر).`
-              : `✅ تم تفعيل تجديد الكوكيز (appState) تلقائياً.\n⚠️ ملاحظة التحديث الفوري: ${firstRenew.reason}`;
-            await sendMessageAsync(api, extraNote, event.threadID, event.messageID).catch(() => {});
+            const d = loadData(); d.appstateAutoRenew = true; saveData(d);
+            const r = await renewAppStateCookies(); startAppStateAutoRenew();
+            await sendMessageAsync(api, r.ok ? `✅ تم تفعيل وتحديث الكوكيز (${r.count}).` : `✅ تم تفعيل التجديد التلقائي.\n⚠️ ${r.reason}`, event.threadID, event.messageID).catch(() => {});
             return;
           }
-
           if (["ايقاف", "إيقاف", "off", "stop"].includes(mode)) {
-            const latestData = loadData();
-            latestData.appstateAutoRenew = false;
-            saveData(latestData);
-            stopAppStateAutoRenew();
-            await sendMessageAsync(api, "🛑 تم إيقاف ميزة تجديد الكوكيز (appState) وستبقى متوقفة عند إعادة التشغيل.", event.threadID, event.messageID).catch(() => {});
+            const d = loadData(); d.appstateAutoRenew = false; saveData(d); stopAppStateAutoRenew();
+            await sendMessageAsync(api, "🛑 تم إيقاف تجديد الكوكيز.", event.threadID, event.messageID).catch(() => {});
             return;
           }
         }
-
-        await sendMessageAsync(
-          api,
-          `استخدم:\n${PREFIX}appstate تجديد تشغيل\n${PREFIX}appstate تجديد ايقاف`,
-          event.threadID,
-          event.messageID
-        ).catch(() => {});
+        await sendMessageAsync(api, `استخدم:\n${PREFIX}appstate تجديد تشغيل\n${PREFIX}appstate تجديد ايقاف`, event.threadID, event.messageID).catch(() => {});
         return;
       }
 
       if (cmd === "cockis") {
-        if (!isDeveloper) {
-          await sendMessageAsync(api, "⛔ هذا الأمر مخصص للمطور فقط.", event.threadID, event.messageID).catch(() => {});
-          return;
-        }
-
-        const extracted = await extractCurrentAppState();
-        const cookieList = extracted.ok && Array.isArray(extracted.state)
-          ? extracted.state
-          : (Array.isArray(appState) ? appState : []);
-        const keys = new Set(cookieList.map(c => String(c?.key || "").toLowerCase()));
-        const hasEssential = keys.has("c_user") && (keys.has("xs") || keys.has("datr"));
-        const autoRenewOn = Boolean(loadData().appstateAutoRenew);
-
-        const report = [
-          "🍪 فحص حالة الكوكيز (AppState):",
-          `• الحالة الحالية: ${hasEssential && reportedOnline ? "✅ جيدة وفعّالة حالياً" : "⚠️ تحتاج مراجعة أو تجديد"}`,
-          `• عدد مفاتيح الكوكيز: ${cookieList.length}`,
-          `• التجديد التلقائي: ${autoRenewOn ? "مفعل 🔄" : "متوقف 🛑"}`,
-          `• الاستمرارية المتوقعة: ${hasEssential ? "قد تدوم لفترة جيدة مع التجديد، لكن عمرها النهائي يعتمد على سياسة فيسبوك وحالة الحساب." : "قد تنتهي سريعاً؛ يُنصح بتحديث appState من حساب سليم."}`
-        ].join("\n");
-
-        await sendMessageAsync(api, report, event.threadID, event.messageID).catch(() => {});
+        if (!isDeveloper) { await sendMessageAsync(api, "⛔ للمطور فقط.", event.threadID, event.messageID).catch(() => {}); return; }
+        const ex = await extractCurrentAppState(), list = ex.ok && Array.isArray(ex.state) ? ex.state : (Array.isArray(appState) ? appState : []);
+        const keys = new Set(list.map(c => String(c?.key || "").toLowerCase())), okEss = keys.has("c_user") && (keys.has("xs") || keys.has("datr"));
+        await sendMessageAsync(api, ["🍪 فحص الكوكيز:", `• الحالة: ${okEss && reportedOnline ? "✅ جيدة وفعّالة" : "⚠️ تحتاج مراجعة"}`, `• عدد العناصر: ${list.length}`, `• التجديد التلقائي: ${loadData().appstateAutoRenew ? "مفعل 🔄" : "متوقف 🛑"}`].join("\n"), event.threadID, event.messageID).catch(() => {});
         return;
       }
 
       if (cmd === "addadminbot") {
-        if (!isDeveloper && !isOwner) {
-          await sendMessageAsync(api, "⛔ هذا الأمر مخصص للمطور أو المالك فقط.", event.threadID, event.messageID).catch(() => {});
-          return;
-        }
-
-        let targetId = String(args[1] || "").trim();
-        if (!targetId && event?.messageReply?.senderID) {
-          targetId = String(event.messageReply.senderID).trim();
-        }
-        if (!targetId && event?.mentions && typeof event.mentions === "object") {
-          const mentionKeys = Object.keys(event.mentions);
-          if (mentionKeys.length) targetId = String(mentionKeys[0]).trim();
-        }
-
-        if (!/^[0-9]{5,25}$/.test(targetId)) {
-          await sendMessageAsync(
-            api,
-            "❌ اكتب ID الحساب أو ردّ على رسالة الشخص بالأمر addadminbot.",
-            event.threadID,
-            event.messageID
-          ).catch(() => {});
-          return;
-        }
-
-        const latestData = loadData();
-        latestData.admins = Array.isArray(latestData.admins) ? latestData.admins.map(String) : [];
-        if (!latestData.admins.includes(targetId)) {
-          latestData.admins.push(targetId);
-          saveData(latestData);
-        }
-
-        await sendMessageAsync(api, `✅ تم إضافة (${targetId}) إلى أدمن البوت.`, event.threadID, event.messageID).catch(() => {});
+        if (!isDeveloper && !isOwner) { await sendMessageAsync(api, "⛔ للمطور أو المالك فقط.", event.threadID, event.messageID).catch(() => {}); return; }
+        const tid = String(args[1] || event?.messageReply?.senderID || Object.keys(event?.mentions || {})[0] || "").trim();
+        if (!/^[0-9]{5,25}$/.test(tid)) { await sendMessageAsync(api, "❌ اكتب ID الحساب أو ردّ على رسالته.", event.threadID, event.messageID).catch(() => {}); return; }
+        const d = loadData(); d.admins = [...new Set([...(d.admins || []).map(String), tid])]; saveData(d);
+        await sendMessageAsync(api, `✅ تم إضافة (${tid}) إلى أدمن البوت.`, event.threadID, event.messageID).catch(() => {});
         return;
       }
 
       if (cmd === "adminbot") {
-        if (!isDeveloper && !isOwner) {
-          await sendMessageAsync(api, "⛔ هذا الأمر مخصص للمطور أو المالك فقط.", event.threadID, event.messageID).catch(() => {});
+        if (!isDeveloper && !isOwner) { await sendMessageAsync(api, "⛔ للمطور أو المالك فقط.", event.threadID, event.messageID).catch(() => {}); return; }
+        const d = loadData(), list = [...new Set((d.admins || []).map(String).filter(x => /^[0-9]{5,25}$/.test(x)))];
+        const a1 = String(args[1] || "").trim();
+        if (/^\d+$/.test(a1)) {
+          const i = parseInt(a1, 10) - 1;
+          if (i < 0 || i >= list.length) { await sendMessageAsync(api, "❌ رقم غير صحيح.", event.threadID, event.messageID).catch(() => {}); return; }
+          const rem = list[i]; d.admins = list.filter((_, idx) => idx !== i); saveData(d);
+          await sendMessageAsync(api, `🗑️ تم حذف (${rem}).`, event.threadID, event.messageID).catch(() => {});
           return;
         }
-
-        const latestData = loadData();
-        const adminList = Array.isArray(latestData.admins)
-          ? [...new Set(latestData.admins.map(String).filter(id => /^[0-9]{5,25}$/.test(id)))]
-          : [];
-
-        const arg1 = String(args[1] || "").trim();
-        if (/^\d+$/.test(arg1)) {
-          const idx = Number.parseInt(arg1, 10) - 1;
-          if (idx < 0 || idx >= adminList.length) {
-            await sendMessageAsync(api, "❌ رقم غير صحيح في قائمة الأدمن.", event.threadID, event.messageID).catch(() => {});
-            return;
-          }
-          const removedId = adminList[idx];
-          latestData.admins = adminList.filter((_, i) => i !== idx);
-          saveData(latestData);
-          await sendMessageAsync(api, `🗑️ تم حذف (${removedId}) من قائمة أدمن البوت.`, event.threadID, event.messageID).catch(() => {});
-          return;
-        }
-
-        if (!adminList.length) {
-          await sendMessageAsync(api, "📋 لا يوجد أدمن مضافون حالياً في البوت.", event.threadID, event.messageID).catch(() => {});
-          return;
-        }
-
-        const lines = [
-          "🛡️ قائمة أدمن البوت:",
-          ...adminList.map((id, i) => `${i + 1}. 🆔 ${id}`),
-          "",
-          "لحذف أدمن اكتب: adminbot [الرقم]"
-        ];
-        await sendMessageAsync(api, lines.join("\n"), event.threadID, event.messageID).catch(() => {});
+        await sendMessageAsync(api, list.length ? ["🛡️ أدمن البوت:", ...list.map((id, i) => `${i + 1}. 🆔 ${id}`), "", "للحذف: adminbot [الرقم]"].join("\n") : "📋 لا يوجد أدمن مضافون.", event.threadID, event.messageID).catch(() => {});
         return;
       }
 
       if (cmd === "nickbot") {
-        if (!isDeveloper && !isOwner) {
-          await sendMessageAsync(api, "⛔ هذا الأمر مخصص للمطور أو المالك فقط.", event.threadID, event.messageID).catch(() => {});
-          return;
-        }
-
-        const newNick = String(args.rawText || args.slice(1).join(" ") || "").trim();
-        if (!newNick) {
-          await sendMessageAsync(api, "❌ اكتب الكنية المطلوبة بعد الأمر، مثال: nickbot FELIX BOT", event.threadID, event.messageID).catch(() => {});
-          return;
-        }
-
-        config.BOT_NICK = newNick;
-        config.NICK_GUARD_ENABLED = true;
-
-        try {
-          saveConfigPatch((latest) => {
-            latest.BOT_NICK = newNick;
-            latest.NICK_GUARD_ENABLED = true;
-            latest.SESSIONS = latest.SESSIONS && typeof latest.SESSIONS === "object" ? latest.SESSIONS : {};
-            latest.SESSIONS[SESSION_ID] = {
-              ...(latest.SESSIONS[SESSION_ID] || {}),
-              BOT_NICK: newNick,
-              NICK_GUARD_ENABLED: true
-            };
-          });
-        } catch {}
-
-        try {
-          const latestData = loadData();
-          latestData.botNickProtection = newNick;
-          saveData(latestData);
-        } catch {}
-
-        const targetThread = String(event.threadID || "");
-        let appliedNow = false;
-        if (targetThread) {
-          try {
-            await setNicknameCompat(newNick, targetThread, BOT_ID);
-            appliedNow = true;
-          } catch {}
-        }
-
+        if (!isDeveloper && !isOwner) { await sendMessageAsync(api, "⛔ للمطور أو المالك فقط.", event.threadID, event.messageID).catch(() => {}); return; }
+        const nk = String(args.rawText || args.slice(1).join(" ") || "").trim();
+        if (!nk) { await sendMessageAsync(api, "❌ اكتب الكنية المطلوبة.", event.threadID, event.messageID).catch(() => {}); return; }
+        config.BOT_NICK = nk; config.NICK_GUARD_ENABLED = true;
+        try { saveConfigPatch(l => { l.BOT_NICK = nk; l.NICK_GUARD_ENABLED = true; l.SESSIONS = l.SESSIONS || {}; l.SESSIONS[SESSION_ID] = { ...(l.SESSIONS[SESSION_ID] || {}), BOT_NICK: nk, NICK_GUARD_ENABLED: true }; }); } catch {}
+        try { const d = loadData(); d.botNickProtection = nk; saveData(d); } catch {}
+        if (event.threadID) { try { await setNicknameCompat(nk, event.threadID, BOT_ID); } catch {} }
         await checkBotNicknames().catch(() => {});
-        await sendMessageAsync(
-          api,
-          appliedNow
-            ? `✅ تم تغيير كنية البوت إلى (${newNick}) وتفعيل حمايتها.`
-            : `✅ تم حفظ كنية البوت (${newNick}) وتفعيل حمايتها وسيتم تطبيقها في القروبات.`,
-          event.threadID,
-          event.messageID
-        ).catch(() => {});
+        await sendMessageAsync(api, `✅ تم حفظ وحماية كنية البوت (${nk}).`, event.threadID, event.messageID).catch(() => {});
         return;
       }
 
       if (cmd === "orders") {
-        const categories = [
-          {
-            name: "ترفيه",
-            commands: [
-              { cmd: "penterest", desc: "يبحث في بنترست ويرسل حتى 5 صور حسب الكلمة المطلوبة." },
-              { cmd: "يافليكس", desc: "رد فوري من البوت للأدمن والمطور بعبارة (نعم ياربي)." }
-            ]
-          },
-          {
-            name: "إدارة القروبات والطلبات",
-            commands: [
-              { cmd: "groups", desc: "يعرض القروبات وطلبات المراسلة ويتيح الإرسال، تغيير الاسم، تغيير كنية عضو بالـ ID، وقبول الطلبات بالرد (هلن 🪽)." },
-              { cmd: "nickbot", desc: "يغيّر كنية البوت ويحميها في القروبات." }
-            ]
-          },
-          {
-            name: "الصلاحيات والجلسة",
-            commands: [
-              { cmd: "addadminbot", desc: "يضيف أدمن للبوت عبر ID الحساب أو بالرد على رسالة." },
-              { cmd: "adminbot", desc: "يعرض قائمة الأدمن ويتيح حذف أي أدمن برقمه." },
-              { cmd: "appstate", desc: "يتحكم بتجديد الكوكيز (تشغيل / ايقاف)." },
-              { cmd: "cockis", desc: "يفحص حالة الكوكيز الحالية واستمراريتها." }
-            ]
-          },
-          {
-            name: "النظام",
-            commands: [
-              { cmd: "مدة", desc: "يعرض وقت التشغيل والذاكرة والنسخة والبادئة والمعرّفات." }
-            ]
-          }
+        const cats = [
+          { name: "ترفيه", cmds: [["penterest", "بحث صور بنترست حتى 5 صور."], ["يافليكس", "رد فوري للأدمن والمطور (نعم ياربي)."]] },
+          { name: "إدارة القروبات والطلبات", cmds: [["groups", "قائمة القروبات والطلبات (ارسال / اسم / فك / كنية / قبول)."], ["nickbot", "تغيير وحماية كنية البوت."], ["addlock", "تعويض فوري عند مغادرة أو طرد عضو باستخدام قائمة الحسابات."], ["devil", "إرسال متقطع بمدى ثواني ثم 16 دقيقة وهروب."], ["طلبات صداقة", "عرض وقبول أو حذف طلبات الصداقة."]] },
+          { name: "الصلاحيات والجلسة", cmds: [["addadminbot", "إضافة أدمن للبوت."], ["adminbot", "عرض وحذف أدمن البوت."], ["appstate", "تشغيل/إيقاف تجديد الكوكيز."], ["cockis", "فحص حالة الكوكيز."]] },
+          { name: "النظام", cmds: [["مدة", "حالة التشغيل والذاكرة والمعرّفات."]] }
         ];
-
-        const rawArg = String(args[1] || "").trim();
-        if (/^\d+$/.test(rawArg)) {
-          const catIndex = Number.parseInt(rawArg, 10) - 1;
-          const chosenCat = categories[catIndex];
-          if (!chosenCat) {
-            await sendMessageAsync(api, "❌ رقم الفئة غير موجود. اكتب orders لعرض الفئات.", event.threadID, event.messageID).catch(() => {});
-            return;
-          }
-          const detailLines = [
-            `📂 فئة: ${chosenCat.name} (${chosenCat.commands.length} أوامر)`,
-            "────────────────────",
-            ...chosenCat.commands.map((item, idx) => `${idx + 1}. ${item.cmd} — ${item.desc}`)
-          ];
-          await sendMessageAsync(api, detailLines.join("\n"), event.threadID, event.messageID).catch(() => {});
+        const rawN = String(args[1] || "").trim();
+        if (/^\d+$/.test(rawN)) {
+          const c = cats[parseInt(rawN, 10) - 1];
+          if (!c) { await sendMessageAsync(api, "❌ رقم غير موجود.", event.threadID, event.messageID).catch(() => {}); return; }
+          await sendMessageAsync(api, [`📂 ${c.name} (${c.cmds.length})`, "────────────", ...c.cmds.map(([x, y], i) => `${i + 1}. ${x} — ${y}`)].join("\n"), event.threadID, event.messageID).catch(() => {});
           return;
         }
-
-        const listLines = [
-          "📚 الفئات المتاحة:",
-          ...categories.map((cat, idx) => `${cat.name} (${cat.commands.length} أوامر) ${idx + 1}`),
-          "",
-          "اكتب: orders [رقم الفئة] لعرض الأوامر مع شرحها."
-        ];
-        await sendMessageAsync(api, listLines.join("\n"), event.threadID, event.messageID).catch(() => {});
+        await sendMessageAsync(api, ["📚 الفئات:", ...cats.map((c, i) => `${c.name} (${c.cmds.length}) ${i + 1}`), "", "اكتب: orders [الرقم]"].join("\n"), event.threadID, event.messageID).catch(() => {});
         return;
       }
 
-      if (cmd === "groups") {
+      if (cmd === "addlock") {
         if (!isDeveloper && !isOwner && !isAdmin) {
           await sendMessageAsync(api, "⛔ هذا الأمر مخصص للإدارة والمطور فقط.", event.threadID, event.messageID).catch(() => {});
           return;
         }
 
-        const gKey = `${senderID}:${String(event.threadID)}`;
-        const subText = String(args.rawText || args.slice(1).join(" ") || "").trim();
+        const cfg = normalizeAllConfig();
+        const cmdArgs = args.slice(1);
+        const currentTid = String(event.threadID || "");
+        const sub = String(cmdArgs[0] || "").toLowerCase();
 
-        if (!subText || /^(قائمة|list)$/i.test(subText)) {
-          let inboxList = [];
-          let pendingList = [];
-          try {
-            inboxList = (await getThreadListSafe(api, 40, null, ["INBOX"])) || [];
-          } catch {}
-          try {
-            pendingList = (await getThreadListSafe(api, 30, null, ["PENDING", "OTHER"])) || [];
-          } catch {}
-
-          const entries = [];
-          const outLines = ["👥 قروبات ومحادثات البوت:"];
-
-          for (const t of Array.isArray(inboxList) ? inboxList : []) {
-            if (!t || !t.threadID || !t.isGroup) continue;
-            const tid = String(t.threadID);
-            if (entries.some(x => x.threadID === tid)) continue;
-            const tName = String(t.threadName || t.name || tid).trim();
-            entries.push({ threadID: tid, name: tName, isGroup: true, section: "inbox" });
-            outLines.push(`${entries.length}. 👥 ${tName} (${tid})`);
+        if (sub === "on" || sub === "تفعيل") {
+          if (!cfg[currentTid]) {
+            await sendMessageAsync(api, "❌ لا توجد إعدادات لهذه المجموعة.", currentTid, event.messageID).catch(() => {});
+            return;
           }
-
-          outLines.push("", "📨 طلبات المراسلة:");
-          let hasPending = false;
-          for (const t of Array.isArray(pendingList) ? pendingList : []) {
-            if (!t || !t.threadID) continue;
-            const tid = String(t.threadID);
-            if (entries.some(x => x.threadID === tid)) continue;
-            const tName = String(t.threadName || t.name || tid).trim();
-            entries.push({ threadID: tid, name: tName, isGroup: Boolean(t.isGroup), section: "pending" });
-            outLines.push(`${entries.length}. 📩 ${tName} (${tid})`);
-            hasPending = true;
-          }
-          if (!hasPending) outLines.push("لا توجد طلبات مراسلة حالياً.");
-
-          outLines.push(
-            "",
-            "اختر رقماً: groups [رقم]",
-            "ثم استخدم:",
-            "• groups ارسال [النص]",
-            "• groups اسم [الاسم الجديد]",
-            "• groups كنية [ID العضو] [الكنية]",
-            "• groups قبول [نص اختياري]"
-          );
-
-          groupControlStates.set(gKey, { entries, selected: null, updatedAt: Date.now() });
-          await sendMessageAsync(api, outLines.join("\n"), event.threadID, event.messageID).catch(() => {});
+          normalizeGroup(cfg[currentTid]);
+          cfg[currentTid].enabled = true;
+          saveAddLockConfig(cfg);
+          await sendMessageAsync(api, "✅ تم تفعيل AddLock — سيعوض فقط عند مغادرة/طرد عضو.", currentTid, event.messageID).catch(() => {});
           return;
         }
 
-        const gParts = subText.split(/\s+/);
-        const firstWord = String(gParts[0] || "").toLowerCase();
-        const currentState = groupControlStates.get(gKey);
+        if (sub === "off" || sub === "إيقاف" || sub === "ايقاف") {
+          if (cfg[currentTid]) {
+            cfg[currentTid].enabled = false;
+            saveAddLockConfig(cfg);
+          }
+          await sendMessageAsync(api, "🔓 تم إيقاف AddLock", currentTid, event.messageID).catch(() => {});
+          return;
+        }
 
-        if (/^\d+$/.test(firstWord) || ["اختيار", "select"].includes(firstWord)) {
-          const numStr = /^\d+$/.test(firstWord) ? firstWord : gParts[1];
-          const num = Number.parseInt(numStr, 10);
-          if (!currentState?.entries?.length) {
-            await sendMessageAsync(api, "⚠️ اعرض القائمة أولاً بالأمر: groups", event.threadID, event.messageID).catch(() => {});
+        if (sub === "status" || sub === "حالة") {
+          const gData = cfg[currentTid];
+          if (!gData) {
+            await sendMessageAsync(api, "⏹ AddLock غير مجهز لهذه المجموعة.", currentTid, event.messageID).catch(() => {});
             return;
           }
-          if (!Number.isInteger(num) || num < 1 || num > currentState.entries.length) {
-            await sendMessageAsync(api, `❌ رقم غير صحيح. اختر من 1 إلى ${currentState.entries.length}.`, event.threadID, event.messageID).catch(() => {});
-            return;
-          }
-
-          const picked = currentState.entries[num - 1];
-          groupControlStates.set(gKey, { ...currentState, selected: picked, updatedAt: Date.now() });
-
+          normalizeGroup(gData);
           await sendMessageAsync(
             api,
-            [
-              `✅ تم تحديد: ${picked.name}`,
-              `🆔 ${picked.threadID}`,
-              "الأوامر المتاحة للتحديد الحالي:",
-              "• groups ارسال [الرسالة]",
-              "• groups اسم [الاسم الجديد]",
-              "• groups كنية [ID العضو] [الكنية]",
-              "• groups قبول [نص اختياري]"
-            ].join("\n"),
-            event.threadID,
+            "🔒 AddLock\n" +
+            `الحالة: ${gData.enabled ? "✅ مفعّل" : "⏹ موقوف"}\n` +
+            `الحسابات في القائمة: ${gData.accounts.length}\n` +
+            `آخر إضافة: ${gData.lastSuccessAt ? new Date(gData.lastSuccessAt).toLocaleString() : "لا يوجد"}`,
+            currentTid,
             event.messageID
           ).catch(() => {});
           return;
         }
 
-        const selectedTarget = currentState?.selected;
-        if (!selectedTarget) {
-          await sendMessageAsync(api, "⚠️ اختر قروباً أو طلباً أولاً: groups [رقم]", event.threadID, event.messageID).catch(() => {});
-          return;
-        }
-
-        const restText = subText.slice(gParts[0].length).trim();
-
-        if (["ارسال", "إرسال", "send"].includes(firstWord)) {
-          if (!restText) {
-            await sendMessageAsync(api, "❌ اكتب الرسالة بعد: groups ارسال", event.threadID, event.messageID).catch(() => {});
+        if (sub === "list" || sub === "قائمة") {
+          const entries = Object.entries(cfg);
+          if (!entries.length) {
+            await sendMessageAsync(api, "📋 لا توجد مجموعات محفوظة.", currentTid, event.messageID).catch(() => {});
             return;
           }
-          await sendMessageAsync(api, restText, selectedTarget.threadID);
-          await sendMessageAsync(api, `✅ تم إرسال الرسالة إلى (${selectedTarget.name}).`, event.threadID, event.messageID).catch(() => {});
+          const lines = ["📋 AddLock"];
+          for (const [id, gData] of entries) {
+            normalizeGroup(gData);
+            lines.push(`${gData.enabled ? "✅" : "⏹"} ${id} | حسابات القائمة: ${gData.accounts.length}`);
+          }
+          await sendMessageAsync(api, lines.join("\n"), currentTid, event.messageID).catch(() => {});
           return;
         }
 
-        if (["اسم", "الاسم", "name"].includes(firstWord)) {
-          if (!restText) {
-            await sendMessageAsync(api, "❌ اكتب الاسم الجديد بعد: groups اسم", event.threadID, event.messageID).catch(() => {});
-            return;
+        if (sub === "clear" || sub === "مسح") {
+          delete cfg[currentTid];
+          const state = runtimeFor(currentTid);
+          if (state.timer) {
+            clearTimeout(state.timer);
+            state.timer = null;
           }
-          await setGroupNameCompat(restText, selectedTarget.threadID);
-          const d = loadData();
-          d.savedGroupNames = d.savedGroupNames && typeof d.savedGroupNames === "object" ? d.savedGroupNames : {};
-          d.savedGroupNames[selectedTarget.threadID] = restText;
-          saveData(d);
-          selectedTarget.name = restText;
-          await sendMessageAsync(api, `✅ تم تغيير اسم القروب إلى: ${restText}`, event.threadID, event.messageID).catch(() => {});
+          state.queue = 0;
+          saveAddLockConfig(cfg);
+          await sendMessageAsync(api, "✅ تم مسح AddLock لهذه المجموعة.", currentTid, event.messageID).catch(() => {});
           return;
         }
-        if (["فك", "الغاء", "إلغاء", "unname"].includes(firstWord)) {
-          const d = loadData();
-          if (d?.savedGroupNames && Object.prototype.hasOwnProperty.call(d.savedGroupNames, selectedTarget.threadID)) {
-            delete d.savedGroupNames[selectedTarget.threadID];
-            saveData(d);
+
+        const parsed = parseAddLockCommand(cmdArgs, currentTid);
+        const targetTid = String(parsed.targetTid);
+
+        if (parsed.activateOnly) {
+          if (!cfg[targetTid]) {
+            await sendMessageAsync(api, "❌ هذه المجموعة غير مجهزة بعد.", currentTid, event.messageID).catch(() => {});
+            return;
           }
-          groupNameLastAttempt.delete(String(selectedTarget.threadID));
+          normalizeGroup(cfg[targetTid]);
+          cfg[targetTid].enabled = true;
+          saveAddLockConfig(cfg);
           await sendMessageAsync(
             api,
-            `🔓 تم إيقاف حماية اسم القروب (${selectedTarget.name}) ولن يسترجعه البوت تلقائياً.`,
-            event.threadID,
+            `✅ تم تفعيل AddLock للمجموعة ${targetTid} — التعويض عند المغادرة فقط.`,
+            currentTid,
             event.messageID
           ).catch(() => {});
           return;
         }
 
-        if (["كنية", "nick"].includes(firstWord)) {
-          const nickParts = restText.split(/\s+/);
-          const targetUserId = String(nickParts[0] || "").trim();
-          const targetNick = nickParts.slice(1).join(" ").trim();
-          if (!/^[0-9]{5,25}$/.test(targetUserId) || !targetNick) {
-            await sendMessageAsync(api, "❌ الصيغة الصحيحة: groups كنية [ID العضو] [الكنية]", event.threadID, event.messageID).catch(() => {});
-            return;
-          }
-          await setNicknameCompat(targetNick, selectedTarget.threadID, targetUserId);
-          await sendMessageAsync(api, `✅ تم تغيير كنية العضو (${targetUserId}) إلى (${targetNick}).`, event.threadID, event.messageID).catch(() => {});
+        const values = parsed.values;
+        if (!values.length) {
+          await sendMessageAsync(api, "❌ أرسل UID أو رابط حساب.", currentTid, event.messageID).catch(() => {});
           return;
         }
 
-        if (["قبول", "accept"].includes(firstWord)) {
-          const greetingMsg = restText || "هلن 🪽";
-          await sendMessageAsync(api, greetingMsg, selectedTarget.threadID);
-          await sendMessageAsync(api, `✅ تم قبول طلب المراسلة وإرسال: ${greetingMsg}`, event.threadID, event.messageID).catch(() => {});
+        const resolved = [];
+        const failed = [];
+        for (const raw of values) {
+          const uid = await resolveFacebookUID(raw);
+          if (uid) resolved.push(uid);
+          else failed.push(String(raw));
+        }
+
+        const clean = uniqueIDs(resolved);
+        if (!clean.length) {
+          await sendMessageAsync(
+            api,
+            "❌ لم يتم العثور على UID صالح.\nمثال:\n/addlock https://www.facebook.com/profile.php?id=61590418749973",
+            currentTid,
+            event.messageID
+          ).catch(() => {});
           return;
         }
 
-        await sendMessageAsync(
-          api,
-          "❌ أمر غير معروف ضمن groups. استخدم: ارسال / اسم / كنية / قبول",
-          event.threadID,
-          event.messageID
-        ).catch(() => {});
+        if (!cfg[targetTid]) {
+          cfg[targetTid] = {
+            enabled: true,
+            accounts: [],
+            links: [],
+            pending: 0,
+            lastEventAt: 0,
+            lastSuccessAt: 0,
+            retryAt: 0
+          };
+        }
+        normalizeGroup(cfg[targetTid]);
+
+        cfg[targetTid].accounts = uniqueIDs([...cfg[targetTid].accounts, ...clean]);
+        cfg[targetTid].links = cfg[targetTid].accounts.slice();
+        cfg[targetTid].enabled = true;
+        saveAddLockConfig(cfg);
+
+        let reply =
+          "✅ تم تجهيز وتفعيل AddLock مباشرة\n" +
+          `📌 المجموعة: ${targetTid}\n` +
+          `👤 الحسابات المحفوظة: ${cfg[targetTid].accounts.length}`;
+
+        if (failed.length) {
+          reply += `\n⚠️ تعذر حل ${failed.length} رابط، ولم يتم حذف الحسابات القديمة.`;
+        }
+
+        await sendMessageAsync(api, reply, currentTid, event.messageID).catch(() => {});
+        return;
+      }
+
+      if (cmd === "devil") {
+        if (!isDeveloper && !isOwner && !isAdmin) { await sendMessageAsync(api, "⛔ للإدارة والمطور فقط.", event.threadID, event.messageID).catch(() => {}); return; }
+        const tid = String(event.threadID || "").trim(), raw = String(args.rawText || args.slice(1).join(" ") || "").trim();
+        if (!raw || /^(off|ايقاف|إيقاف|stop)$/i.test(raw)) { clearDevilSession(tid); await sendMessageAsync(api, "🛑 تم إيقاف devil.", tid, event.messageID).catch(() => {}); return; }
+        const m = raw.match(/^(.*?)\s+(\d+)(?:s|ث)?\s+(\d+)(?:s|ث)?$/i);
+        const txt = String(m?.[1] || "").trim(), minS = parseInt(m?.[2] || "", 10), maxS = parseInt(m?.[3] || "", 10);
+        if (!m || !txt || minS <= 0 || maxS < minS) { await sendMessageAsync(api, "❌ مثال: devil مرحبا 20 30", tid, event.messageID).catch(() => {}); return; }
+        startDevilLoop(tid, txt, minS, maxS);
+        await sendMessageAsync(api, `😈 تم تشغيل devil (${txt}) بين ${minS}s و ${maxS}s.`, tid, event.messageID).catch(() => {});
+        return;
+      }
+
+      if (cmd === "طلبات") {
+        if (!isDeveloper && !isOwner && !isAdmin) { await sendMessageAsync(api, "⛔ للإدارة والمطور فقط.", event.threadID, event.messageID).catch(() => {}); return; }
+        const key = `${senderID}:${evTid}`, sArgs = args.slice(1), act = String(sArgs[0] || "").toLowerCase();
+        if (!act || ["قائمة", "list"].includes(act)) {
+          const reqs = (await fcaBridge.getFriendRequestsCompat()).map(r => ({ userID: String(r?.userID || r?.id || "").trim(), name: String(r?.name || r?.userID || "مستخدم").trim() })).filter(x => /^[0-9]{5,25}$/.test(x.userID));
+          friendRequestStates.set(key, { list: reqs });
+          if (!reqs.length) { await sendMessageAsync(api, "📭 لا توجد طلبات صداقة.", event.threadID, event.messageID).catch(() => {}); return; }
+          await sendMessageAsync(api, [`👥 طلبات الصداقة (${reqs.length}):`, ...reqs.map((x, i) => `${i + 1}. ${x.name} (${x.userID})`), "", "• قبول: طلبات صداقة قبول [الرقم]", "• حذف: طلبات صداقة حذف [الرقم]"].join("\n"), event.threadID, event.messageID).catch(() => {});
+          return;
+        }
+        const st = friendRequestStates.get(key), num = parseInt(String(sArgs[1] || ""), 10);
+        if (!st?.list?.length || !Number.isInteger(num) || num < 1 || num > st.list.length) { await sendMessageAsync(api, "❌ اعرض القائمة واختر رقماً صحيحاً.", event.threadID, event.messageID).catch(() => {}); return; }
+        const target = st.list[num - 1];
+        if (["قبول", "accept"].includes(act)) { await fcaBridge.acceptFriendRequestCompat(target.userID); st.list.splice(num - 1, 1); await sendMessageAsync(api, `✅ تم قبول: ${target.name}`, event.threadID, event.messageID).catch(() => {}); }
+        else if (["حذف", "رفض", "delete", "reject"].includes(act)) { await fcaBridge.deleteFriendRequestCompat(target.userID); st.list.splice(num - 1, 1); await sendMessageAsync(api, `🗑️ تم حذف: ${target.name}`, event.threadID, event.messageID).catch(() => {}); }
+        return;
+      }
+
+      if (cmd === "groups") {
+        if (!isDeveloper && !isOwner && !isAdmin) { await sendMessageAsync(api, "⛔ للإدارة والمطور فقط.", event.threadID, event.messageID).catch(() => {}); return; }
+        const key = `${senderID}:${evTid}`, sub = String(args.rawText || args.slice(1).join(" ") || "").trim();
+        if (!sub || /^(قائمة|list)$/i.test(sub)) {
+          let inbox = [], pending = [];
+          try { inbox = (await getThreadListSafe(api, 40, null, ["INBOX"])) || []; } catch {}
+          try { pending = (await getThreadListSafe(api, 30, null, ["PENDING", "OTHER"])) || []; } catch {}
+          const entries = [], lines = ["👥 القروبات:"];
+          for (const t of inbox) { if (t?.threadID && t?.isGroup && !entries.some(x => x.threadID === String(t.threadID))) { const tid = String(t.threadID), nm = String(t.threadName || t.name || tid).trim(); entries.push({ threadID: tid, name: nm }); lines.push(`${entries.length}. 👥 ${nm} (${tid})`); } }
+          lines.push("", "📨 طلبات المراسلة:");
+          let anyP = false;
+          for (const t of pending) { if (t?.threadID && !entries.some(x => x.threadID === String(t.threadID))) { const tid = String(t.threadID), nm = String(t.threadName || t.name || tid).trim(); entries.push({ threadID: tid, name: nm }); lines.push(`${entries.length}. 📩 ${nm} (${tid})`); anyP = true; } }
+          if (!anyP) lines.push("لا توجد طلبات مراسلة.");
+          lines.push("", "اختر رقماً: groups [رقم]", "• groups ارسال [النص]", "• groups اسم [الاسم]", "• groups فك", "• groups كنية [ID] [الكنية]", "• groups قبول [نص اختياري]");
+          groupControlStates.set(key, { entries, selected: null });
+          await sendMessageAsync(api, lines.join("\n"), event.threadID, event.messageID).catch(() => {});
+          return;
+        }
+        const parts = sub.split(/\s+/), fw = String(parts[0] || "").toLowerCase(), st = groupControlStates.get(key);
+        if (/^\d+$/.test(fw) || ["اختيار", "select"].includes(fw)) {
+          const num = parseInt(/^\d+$/.test(fw) ? fw : parts[1], 10);
+          if (!st?.entries?.length || !Number.isInteger(num) || num < 1 || num > st.entries.length) { await sendMessageAsync(api, "❌ اختر رقماً صحيحاً من القائمة.", event.threadID, event.messageID).catch(() => {}); return; }
+          const picked = st.entries[num - 1]; st.selected = picked;
+          await sendMessageAsync(api, `✅ تم تحديد: ${picked.name}\n🆔 ${picked.threadID}\n• groups ارسال [الرسالة]\n• groups اسم [الاسم]\n• groups فك\n• groups كنية [ID] [الكنية]\n• groups قبول [نص اختياري]`, event.threadID, event.messageID).catch(() => {});
+          return;
+        }
+        if (!st?.selected) { await sendMessageAsync(api, "⚠️ اختر قروباً أو طلباً أولاً: groups [رقم]", event.threadID, event.messageID).catch(() => {}); return; }
+        const sel = st.selected, rest = sub.slice(parts[0].length).trim();
+        if (["ارسال", "إرسال", "send"].includes(fw)) {
+          if (!rest) { await sendMessageAsync(api, "❌ اكتب الرسالة.", event.threadID, event.messageID).catch(() => {}); return; }
+          await sendMessageAsync(api, rest, sel.threadID); await sendMessageAsync(api, `✅ تم الإرسال إلى (${sel.name}).`, event.threadID, event.messageID).catch(() => {});
+        } else if (["اسم", "الاسم", "name"].includes(fw)) {
+          if (!rest) { await sendMessageAsync(api, "❌ اكتب الاسم الجديد.", event.threadID, event.messageID).catch(() => {}); return; }
+          await setGroupNameCompat(rest, sel.threadID);
+          const d = loadData(); d.savedGroupNames = { ...(d.savedGroupNames || {}), [sel.threadID]: rest }; saveData(d); sel.name = rest;
+          await sendMessageAsync(api, `✅ تم تغيير الاسم إلى: ${rest}`, event.threadID, event.messageID).catch(() => {});
+        } else if (["فك", "الغاء", "إلغاء", "unname"].includes(fw)) {
+          const d = loadData(); if (d.savedGroupNames) { delete d.savedGroupNames[sel.threadID]; saveData(d); }
+          nameLastAttempt.delete(String(sel.threadID));
+          await sendMessageAsync(api, `🔓 تم إيقاف حماية اسم (${sel.name}).`, event.threadID, event.messageID).catch(() => {});
+        } else if (["كنية", "nick"].includes(fw)) {
+          const np = rest.split(/\s+/), uid = String(np[0] || "").trim(), nk = np.slice(1).join(" ").trim();
+          if (!/^[0-9]{5,25}$/.test(uid) || !nk) { await sendMessageAsync(api, "❌ الصيغة: groups كنية [ID] [الكنية]", event.threadID, event.messageID).catch(() => {}); return; }
+          await setNicknameCompat(nk, sel.threadID, uid);
+          await sendMessageAsync(api, `✅ تم تغيير كنية (${uid}) إلى (${nk}).`, event.threadID, event.messageID).catch(() => {});
+        } else if (["قبول", "accept"].includes(fw)) {
+          const greet = rest || "هلن 🪽";
+          await sendMessageAsync(api, greet, sel.threadID);
+          await sendMessageAsync(api, `✅ تم القبول وإرسال: ${greet}`, event.threadID, event.messageID).catch(() => {});
+        } else {
+          await sendMessageAsync(api, "❌ استخدم: ارسال / اسم / فك / كنية / قبول", event.threadID, event.messageID).catch(() => {});
+        }
         return;
       }
 
       if (cmd === "penterest") {
-        const searchQuery = String(args.rawText || args.slice(1).join(" ") || "").trim();
-        if (!searchQuery) {
-          await sendMessageAsync(
-            api,
-            `🖼️ اكتب كلمة البحث بعد الأمر، مثال:\n${PREFIX}penterest anime wallpaper`,
-            event.threadID,
-            event.messageID
-          ).catch(() => {});
-          return;
-        }
-
-        const images = await fetchPinterestImages(searchQuery, 5);
-        if (!images.length) {
-          await sendMessageAsync(
-            api,
-            `❌ لم أتمكن من جلب صور من Pinterest لكلمة: ${searchQuery}`,
-            event.threadID,
-            event.messageID
-          ).catch(() => {});
-          return;
-        }
-
-        const tempPaths = [];
-        const attachments = [];
+        const q = String(args.rawText || args.slice(1).join(" ") || "").trim();
+        if (!q) { await sendMessageAsync(api, `🖼️ مثال:\n${PREFIX}penterest anime wallpaper`, event.threadID, event.messageID).catch(() => {}); return; }
+        const imgs = await fetchPinterestImages(q, 5);
+        if (!imgs.length) { await sendMessageAsync(api, `❌ لا توجد نتائج لـ: ${q}`, event.threadID, event.messageID).catch(() => {}); return; }
+        const tmp = [], atts = [];
         try {
-          for (let i = 0; i < images.length; i++) {
-            const imgUrl = images[i];
+          for (let i = 0; i < imgs.length; i++) {
             try {
-              const resp = await fetch(imgUrl, { signal: AbortSignal.timeout(12000) });
-              if (!resp.ok) continue;
-              const arrBuf = await resp.arrayBuffer();
-              const buf = Buffer.from(arrBuf);
-              if (!buf.length) continue;
-              const ext = imgUrl.includes(".png") ? "png" : (imgUrl.includes(".webp") ? "webp" : "jpg");
-              const tempFile = path.join(os.tmpdir(), `felix-pin-${Date.now()}-${i}.${ext}`);
-              fs.writeFileSync(tempFile, buf);
-              tempPaths.push(tempFile);
-              attachments.push(fs.createReadStream(tempFile));
+              const r = await fetch(imgs[i], { signal: AbortSignal.timeout(12000) });
+              if (!r.ok) continue;
+              const buf = Buffer.from(await r.arrayBuffer()); if (!buf.length) continue;
+              const ext = imgs[i].includes(".png") ? "png" : (imgs[i].includes(".webp") ? "webp" : "jpg");
+              const fp = path.join(os.tmpdir(), `felix-pin-${Date.now()}-${i}.${ext}`);
+              fs.writeFileSync(fp, buf); tmp.push(fp); atts.push(fs.createReadStream(fp));
             } catch {}
           }
-
-          if (attachments.length) {
-            await sendMessageAsync(
-              api,
-              {
-                body: `🖼️ نتائج Pinterest (${attachments.length} صور) لـ: ${searchQuery}`,
-                attachment: attachments
-              },
-              event.threadID,
-              event.messageID
-            );
-          } else {
-            await sendMessageAsync(
-              api,
-              `🖼️ صور Pinterest لـ (${searchQuery}):\n${images.join("\n")}`,
-              event.threadID,
-              event.messageID
-            );
-          }
+          if (atts.length) await sendMessageAsync(api, { body: `🖼️ نتائج Pinterest (${atts.length}) لـ: ${q}`, attachment: atts }, event.threadID, event.messageID);
+          else await sendMessageAsync(api, `🖼️ صور Pinterest لـ (${q}):\n${imgs.join("\n")}`, event.threadID, event.messageID);
         } finally {
-          for (const st of attachments) {
-            try { st.destroy(); } catch {}
-          }
-          for (const fp of tempPaths) {
-            try { fs.unlinkSync(fp); } catch {}
-          }
+          for (const s of atts) { try { s.destroy(); } catch {} }
+          for (const f of tmp) { try { fs.unlinkSync(f); } catch {} }
         }
         return;
       }
     }
 
     let customCommands = {};
-    try {
-      customCommands = JSON.parse(fs.readFileSync(CUSTOM_COMMANDS_FILE, "utf8"));
-      if (!customCommands || typeof customCommands !== "object" || Array.isArray(customCommands)) {
-        customCommands = {};
-      }
-    } catch {}
-
-    const customCommand = customCommands[cmd];
-    const hasCustomCommand = !commands[cmd] &&
-      customCommand &&
-      customCommand.enabled === true &&
-      (typeof customCommand.code === "string" ||
-       typeof customCommand.reply === "string");
-
-    if (!commands[cmd] && !hasCustomCommand) return;
+    try { customCommands = JSON.parse(fs.readFileSync(CUSTOM_COMMANDS_FILE, "utf8")); } catch {}
+    const cc = customCommands?.[cmd], hasCC = !commands[cmd] && cc?.enabled === true && (typeof cc.code === "string" || typeof cc.reply === "string");
+    if (!commands[cmd] && !hasCC) return;
 
     stats.recordCommand(cmd, senderID, event.threadID);
+    if (!canExecuteCommand({ cmd, isDeveloper, isOwner, isAdmin, publicMode: data.publicMode === true })) { stats.recordUnauthorized(cmd); return; }
 
-    const publicMode = data.publicMode === true;
-
-    if (!canExecuteCommand({ cmd, isDeveloper, isOwner, isAdmin, publicMode })) {
-      stats.recordUnauthorized(cmd);
-      return;
-    }
+    try { if (typeof api.sendTypingIndicator === "function") await api.sendTypingIndicator(String(event.threadID), true, { duration: 3000, autoStop: true }); } catch {}
+    await humanDelay(1800, 3400);
 
     try {
-      if (typeof api.sendTypingIndicator === "function") {
-        await api.sendTypingIndicator(String(event.threadID), true, {
-          duration: 3000,
-          autoStop: true
-        });
+      if (hasCC) {
+        if (typeof cc.code === "string" && cc.code.trim()) {
+          const fn = new Function("return (" + cc.code + ")")();
+          if (typeof fn === "function") await fn(api, event, args, startTime, loadData, saveData, automicTimers, config, hostingInfo, botSentMessages, BOT_ID);
+        } else if (typeof cc.reply === "string") api.sendMessage(cc.reply, event.threadID);
       } else {
-        console.log("مؤشر الكتابة غير متاح في API.");
+        await commands[cmd](api, event, args, startTime, loadData, saveData, automicTimers, config, hostingInfo, botSentMessages, BOT_ID, Object.keys(commands), Object.keys(customCommands).filter(n => !commands[n] && customCommands[n]?.enabled === true), commands, { isDeveloper, isOwner, isAdmin });
       }
-    } catch (typingError) {
-      console.log("تعذر إظهار مؤشر الكتابة:", typingError?.message || typingError);
-    }
-
-    await new Promise(resolve => setTimeout(resolve, 3000));
-
-    if (hasCustomCommand) {
-      try {
-        if (typeof customCommand.code === "string" && customCommand.code.trim()) {
-          const customFn = new Function("return (" + customCommand.code + ")")();
-
-          if (typeof customFn !== "function") {
-            throw new Error("كود الأمر يجب أن يكون دالة JavaScript");
-          }
-
-          const result = customFn(
-            api, event, args, startTime,
-            loadData, saveData, automicTimers,
-            config, hostingInfo, botSentMessages, BOT_ID
-          );
-
-          if (result?.catch) {
-            result.catch(e => {
-              stats.recordCommandError(cmd);
-              console.log("خطأ في الأمر المخصص:", e.message);
-            });
-          }
-        } else if (typeof customCommand.reply === "string") {
-          api.sendMessage(customCommand.reply, event.threadID);
-        }
-      } catch (e) {
-        stats.recordCommandError(cmd);
-        console.log("خطأ في الأمر المخصص:", e.message);
-      }
-      return;
-    }
-
-    try {
-      const result = commands[cmd](
-        api, event, args, startTime,
-        loadData, saveData, automicTimers,
-        config, hostingInfo, botSentMessages, BOT_ID,
-        Object.keys(commands),
-        Object.keys(customCommands).filter(name => {
-          const c = customCommands[name];
-          return !commands[name] && c && c.enabled === true &&
-            (typeof c.code === "string" || typeof c.reply === "string");
-        }),
-        commands,
-        { isDeveloper, isOwner, isAdmin }
-      );
-      if (result?.catch) result.catch(e => {
-        stats.recordCommandError(cmd);
-        console.log("خطأ:", e.message);
-      });
-    } catch (e) {
-      stats.recordCommandError(cmd);
-      console.log("خطأ:", e.message);
-    }
+    } catch (e) { stats.recordCommandError(cmd); console.log("خطأ:", e?.message || e); }
   });
 });
