@@ -659,7 +659,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
     tick();
   }
 
-  // ===== نظام AddLock (إضافة فردية سريعة جداً عند توفر مكان + قائمة مفتوحة بدون حذف بعد الإضافة) =====
+  // ===== نظام AddLock (فاصل 1500ms بين الإضافات + إضافة فردية عند توفر مكان + قائمة مفتوحة بدون حذف بعد الإضافة) =====
   const addLockRunning = new Set();
 
   function getSavedLockIds() {
@@ -701,14 +701,14 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
         participantSet.delete(String(leftUserId).trim());
       }
 
-      // إضافة فردية متسلسلة (واحد تلو الآخر وليس دفعة متزامنة) لضمان أمان الحساب وسرعة الإضافة
+      // إضافة فردية متسلسلة (واحد تلو الآخر) بفاصل 1.5 ثانية بين الأشخاص
       for (const candidateId of queueIds) {
         if (candidateId === String(BOT_ID)) continue;
         if (participantSet.has(candidateId)) continue;
         try {
           await fcaBridge.addUserCompat(candidateId, tid);
           participantSet.add(candidateId);
-          await new Promise(r => setTimeout(r, 250));
+          await new Promise(r => setTimeout(r, 1500));
         } catch {
           break;
         }
@@ -727,7 +727,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
         enforceAddLockInThread(tid).catch(() => {});
       }
     }
-  }, 2500);
+  }, 5000);
 
   const threadTitleCache = new Map();
   const groupControlStates = new Map();
@@ -1703,7 +1703,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
             commands: [
               { cmd: "groups", desc: "يعرض القروبات وطلبات المراسلة ويتيح الإرسال، تغيير الاسم، فك الحماية، تغيير كنية عضو بالـ ID، وقبول الطلبات بالرد (هلن 🪽)." },
               { cmd: "nickbot", desc: "يغيّر كنية البوت ويحميها في القروبات." },
-              { cmd: "addlock", desc: "غلق الإضافة الفردية السريعة وحفظ الآيديات (on / off / menu / [ID] أو الرقم للحذف)." },
+              { cmd: "addlock", desc: "غلق الإضافة الفردية وحفظ الآيديات (on / off / menu / [ID] أو الرقم للحذف)." },
               { cmd: "devil", desc: "إرسال متقطع بمدى ثواني مع حد 3 رسائل متتالية ثم 16 دقيقة وهروب." },
               { cmd: "طلبات صداقة", desc: "عرض طلبات الصداقة وقبولها أو حذفها." }
             ]
