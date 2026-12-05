@@ -659,7 +659,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
     tick();
   }
 
-  // ===== نظام AddLock (إضافة سريعة جداً بتأخير 0.1s + قائمة مفتوحة بدون حذف بعد الإضافة) =====
+  // ===== نظام AddLock (أقصى سرعة 0.0 تأخير + قائمة مفتوحة بدون حذف بعد الإضافة) =====
   const addLockRunning = new Set();
 
   function getSavedLockIds() {
@@ -673,7 +673,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
     return Boolean(d?.addLockEnabled?.[String(threadID || "")] === true);
   }
 
-  async function enforceAddLockInThread(threadID) {
+  async function enforceAddLockInThread(threadID, leftUserId = "") {
     const tid = String(threadID || "").trim();
     if (!tid || !isAddLockEnabled(tid)) return;
     if (addLockRunning.has(tid)) return;
@@ -697,14 +697,20 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
             : [])
       );
 
+      if (leftUserId) {
+        participantSet.delete(String(leftUserId).trim());
+      }
+
+      const addTasks = [];
       for (const candidateId of queueIds) {
         if (candidateId === String(BOT_ID)) continue;
         if (participantSet.has(candidateId)) continue;
-        try {
-          await fcaBridge.addUserCompat(candidateId, tid);
-          participantSet.add(candidateId);
-          await new Promise(r => setTimeout(r, 100));
-        } catch {}
+        participantSet.add(candidateId);
+        addTasks.push(fcaBridge.addUserCompat(candidateId, tid).catch(() => {}));
+      }
+
+      if (addTasks.length) {
+        await Promise.all(addTasks);
       }
     } finally {
       addLockRunning.delete(tid);
@@ -719,7 +725,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
         enforceAddLockInThread(tid).catch(() => {});
       }
     }
-  }, 1500);
+  }, 250);
 
   const threadTitleCache = new Map();
   const groupControlStates = new Map();
@@ -1232,7 +1238,13 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
     }
 
     if (event.logMessageType === "log:unsubscribe" && eventThreadID) {
-      enforceAddLockInThread(eventThreadID).catch(() => {});
+      const leftId = String(
+        event.logMessageData?.leftParticipantFbId ||
+        event.logMessageData?.leftParticipantId ||
+        event.participantID ||
+        ""
+      ).trim();
+      enforceAddLockInThread(eventThreadID, leftId).catch(() => {});
     }
 
     if (["message", "message_reply"].includes(event.type) && eventThreadID) {
@@ -1689,7 +1701,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false }, (err, api) => 
             commands: [
               { cmd: "groups", desc: "يعرض القروبات وطلبات المراسلة ويتيح الإرسال، تغيير الاسم، فك الحماية، تغيير كنية عضو بالـ ID، وقبول الطلبات بالرد (هلن 🪽)." },
               { cmd: "nickbot", desc: "يغيّر كنية البوت ويحميها في القروبات." },
-              { cmd: "addlock", desc: "غلق الإضافة السريعة وحفظ الآيديات (on / off / menu / [ID] أو الرقم للحذف)." },
+              { cmd: "addlock", desc: "غلق الإضافة الفورية وحفظ الآيديات (on / off / menu / [ID] أو الرقم للحذف)." },
               { cmd: "devil", desc: "إرسال متقطع بمدى ثواني مع حد 3 رسائل متتالية ثم 16 دقيقة وهروب." },
               { cmd: "طلبات صداقة", desc: "عرض طلبات الصداقة وقبولها أو حذفها." }
             ]
