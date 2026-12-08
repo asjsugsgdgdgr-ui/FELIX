@@ -39,16 +39,59 @@ try {
   }
 } catch {}
 
-const ROOT = path.resolve(__dirname, "..");
-const DATA_DIR = path.resolve(process.env.FELIX_DATA_DIR || ROOT);
+function resolveExistingDir(candidates) {
+  for (const dir of candidates) {
+    try {
+      if (dir && fs.existsSync(dir) && fs.statSync(dir).isDirectory()) {
+        return dir;
+      }
+    } catch {}
+  }
+  return candidates[0];
+}
+
+const ROOT = fs.existsSync(path.join(__dirname, "commands"))
+  ? __dirname
+  : (fs.existsSync(path.join(__dirname, "..", "commands")) ? path.resolve(__dirname, "..") : __dirname);
+
+const COMMANDS_DIR = resolveExistingDir([
+  path.join(__dirname, "commands"),
+  path.join(ROOT, "commands"),
+  path.join(process.cwd(), "commands"),
+  path.join(process.cwd(), "FELIX", "commands")
+]);
+
+const EVENTS_DIR = resolveExistingDir([
+  path.join(__dirname, "events"),
+  path.join(ROOT, "events"),
+  path.join(process.cwd(), "events"),
+  path.join(process.cwd(), "FELIX", "events")
+]);
+
+const DATA_DIR = path.resolve(process.env.FELIX_DATA_DIR || path.join(os.tmpdir(), "felix-data"));
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
 process.on("uncaughtException", (e) => console.log("خطأ:", e?.message || e));
 process.on("unhandledRejection", (r) => console.log("خطأ:", r?.message || r));
 
 const savedConfig = (() => {
-  try { return JSON.parse(fs.readFileSync(path.join(DATA_DIR, "config.json"), "utf8")); } catch { return {}; }
+  try {
+    if (process.env.FELIX_CONFIG_JSON) {
+      return JSON.parse(process.env.FELIX_CONFIG_JSON);
+    }
+  } catch {}
+  for (const cfgPath of [
+    path.join(DATA_DIR, "config.json"),
+    path.join(ROOT, "config.json"),
+    path.join(process.cwd(), "config.json")
+  ]) {
+    try {
+      if (fs.existsSync(cfgPath)) return JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+    } catch {}
+  }
+  return {};
 })();
+
 const SESSION_ID = String(process.env.FELIX_SESSION_ID || "1");
 if (!/^[123]$/.test(SESSION_ID)) throw new Error("رقم الجلسة غير صالح");
 const SESSION_SUFFIX = SESSION_ID === "1" ? "" : SESSION_ID;
@@ -66,6 +109,8 @@ function getSessionDeveloperSettings(src = {}) {
   let raw = Array.isArray(s.DEV_IDS) ? s.DEV_IDS : (s.DEV_ID ? [s.DEV_ID] : []);
   if (!raw.length && SESSION_ID === "1") {
     raw = [...(Array.isArray(src.DEV_IDS) ? src.DEV_IDS : []), src.DEV_ID, process.env.DEV_ID, ...envDevIds];
+  } else {
+    raw = [...raw, process.env.DEV_ID, ...envDevIds];
   }
   const ids = [...new Set(raw.map(v => String(v || "").trim()).filter(v => /^[0-9]{5,25}$/.test(v)))].slice(0, 50);
   const pref = String(s.DEV_ID || (SESSION_ID === "1" ? src.DEV_ID || process.env.DEV_ID || "" : "") || ids[0] || "").trim();
@@ -86,13 +131,37 @@ const config = {
   DEV_PROFILE_URL: String(sessionConfig.DEV_PROFILE_URL || savedConfig.DEV_PROFILE_URL || "")
 };
 
-const appState = JSON.parse(fs.readFileSync(SESSION_FILE, "utf8"));
+function loadInitialAppState() {
+  if (process.env.APPSTATE_JSON) {
+    try {
+      const parsed = JSON.parse(process.env.APPSTATE_JSON);
+      if (Array.isArray(parsed) && parsed.length) return parsed;
+    } catch (e) {
+      console.log("⚠️ خطأ في قراءة APPSTATE_JSON:", e?.message || e);
+    }
+  }
+  for (const f of [
+    SESSION_FILE,
+    path.join(ROOT, "appState" + SESSION_SUFFIX + ".json"),
+    path.join(process.cwd(), "appState" + SESSION_SUFFIX + ".json")
+  ]) {
+    try {
+      if (fs.existsSync(f)) {
+        const parsed = JSON.parse(fs.readFileSync(f, "utf8"));
+        if (Array.isArray(parsed) && parsed.length) return parsed;
+      }
+    } catch {}
+  }
+  throw new Error("لم يتم العثور على appState صالح (ضع APPSTATE_JSON في متغيرات Railway أو وفر ملف appState.json)");
+}
+
+const appState = loadInitialAppState();
 
 function loadData() {
   try { return JSON.parse(fs.readFileSync(DATA_FILE, "utf8")); }
   catch {
     return {
-      prefix: "/", freePrefix: false, protected: {}, savedMessages: [], owners: [], admins: [],
+      prefix: process.env.BOT_PREFIX || "/", freePrefix: false, protected: {}, savedMessages: [], owners: [], admins: [],
       locked: {}, autoReplyMessages: [], autoReplyEnabled: {}, appstateAutoRenew: true,
       addLockIds: [], addLockEnabled: {}, addLockGroups: {}
     };
@@ -123,7 +192,7 @@ let accountSafetyCooldownUntil = 0;
 
 const RANDOM_WORDS = [
   "برق", "سحاب", "شفق", "نجم", "صقر", "موج", "فجر", "قمة", "أفق", "عاصفة",
-  "FELIX", "edwin-fca", "MQTT", "GraphQL", "Cipher", "Pulse", "Horizon"
+  "FELIX", "edwin-fca", "Railway", "MQTT", "GraphQL", "Cipher", "Pulse"
 ];
 
 const RANDOM_KAZA = [
@@ -138,7 +207,7 @@ const privateConfig = {
   enabled: true,
   passcode: "",
   encryptReplies: false,
-  secretKey: "edwin-fca-private-cipher-key",
+  secretKey: process.env.PRIVATE_CIPHER_KEY || "edwin-fca-private-cipher-key",
   authorizedUsers: new Set()
 };
 
@@ -246,22 +315,44 @@ async function fetchPinterestImages(query, limit = 5) {
 }
 
 const commands = {};
-for (const file of fs.readdirSync(path.join(ROOT, "commands")).sort()) {
-  if (!file.endsWith(".js")) continue;
-  const h = require(path.join(ROOT, "commands", file));
-  commands[file.slice(0, -3)] = h;
-  for (const al of Array.isArray(h.aliases) ? h.aliases : []) {
-    const k = String(al || "").trim().toLowerCase();
-    if (k && !Object.prototype.hasOwnProperty.call(commands, k)) {
-      Object.defineProperty(commands, k, { value: h, enumerable: false, configurable: true, writable: true });
+if (fs.existsSync(COMMANDS_DIR)) {
+  for (const file of fs.readdirSync(COMMANDS_DIR).sort()) {
+    if (!file.endsWith(".js")) continue;
+    try {
+      const h = require(path.join(COMMANDS_DIR, file));
+      const handler = typeof h === "function" ? h : (typeof h?.run === "function" ? h.run : (typeof h?.execute === "function" ? h.execute : h));
+      const cmdName = String(h?.name || file.slice(0, -3)).trim().toLowerCase();
+      commands[cmdName] = handler;
+      commands[file.slice(0, -3).toLowerCase()] = handler;
+      for (const al of Array.isArray(h?.aliases) ? h.aliases : []) {
+        const k = String(al || "").trim().toLowerCase();
+        if (k && !Object.prototype.hasOwnProperty.call(commands, k)) {
+          Object.defineProperty(commands, k, { value: handler, enumerable: false, configurable: true, writable: true });
+        }
+      }
+    } catch (e) {
+      console.log(`⚠️ تعذر تحميل الأمر ${file}:`, e?.message || e);
     }
   }
 }
+console.log(`📂 مجلد الأوامر: ${COMMANDS_DIR} | عدد الأوامر: ${Object.keys(commands).length}`);
 
 const events = {};
-for (const file of fs.readdirSync(path.join(ROOT, "events"))) {
-  if (file.endsWith(".js")) events[file.replace(".js", "")] = require(path.join(ROOT, "events", file));
+if (fs.existsSync(EVENTS_DIR)) {
+  for (const file of fs.readdirSync(EVENTS_DIR).sort()) {
+    if (!file.endsWith(".js")) continue;
+    try {
+      const evMod = require(path.join(EVENTS_DIR, file));
+      const evFn = typeof evMod === "function" ? evMod : (typeof evMod?.run === "function" ? evMod.run : (typeof evMod?.handleEvent === "function" ? evMod.handleEvent : null));
+      if (typeof evFn === "function") {
+        events[file.replace(/\.js$/i, "")] = evFn;
+      }
+    } catch (e) {
+      console.log(`⚠️ تعذر تحميل الحدث ${file}:`, e?.message || e);
+    }
+  }
 }
+console.log(`📂 مجلد الأحداث: ${EVENTS_DIR} | عدد الأحداث: ${Object.keys(events).length}`);
 
 const automicTimers = {}, botSentMessages = {}, startTime = Date.now();
 let currentBotId = null;
@@ -296,16 +387,36 @@ function sendMessageAsync(api, msg, tid, replyId) {
   });
 }
 
+async function triggerTypingCompat(api, tid) {
+  const threadId = String(tid || "");
+  if (!threadId || !api) return;
+  const fns = [
+    api.sendTypingIndicator,
+    api.sendTyping,
+    api.typing
+  ].filter((fn) => typeof fn === "function");
+
+  for (const fn of fns) {
+    try {
+      const r1 = fn.call(api, threadId, () => {});
+      if (r1 && typeof r1.catch === "function") r1.catch(() => {});
+      return;
+    } catch {
+      try {
+        const r2 = fn.call(api, true, threadId, () => {});
+        if (r2 && typeof r2.catch === "function") r2.catch(() => {});
+        return;
+      } catch {}
+    }
+  }
+}
+
 async function sendWithTyping3s(api, msg, tid, replyId, isPrivate = false) {
   let finalMsg = msg;
   if (typeof finalMsg === "string" && isPrivate && privateConfig.encryptReplies) {
     finalMsg = encryptText(finalMsg);
   }
-  try {
-    if (typeof api.sendTypingIndicator === "function") {
-      api.sendTypingIndicator(String(tid), () => {});
-    }
-  } catch {}
+  await triggerTypingCompat(api, tid);
   await new Promise((r) => setTimeout(r, 3000));
   return sendMessageAsync(api, finalMsg, tid, replyId);
 }
@@ -1718,6 +1829,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
     stats.recordCommand(cmd, senderID, event.threadID);
     if (!canExecuteCommand({ cmd, isDeveloper, isOwner, isAdmin, publicMode: data.publicMode === true })) { stats.recordUnauthorized(cmd); return; }
 
+    await triggerTypingCompat(api, event.threadID);
     await humanDelay(1400, 2900);
 
     try {
