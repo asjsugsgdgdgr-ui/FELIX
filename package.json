@@ -2,10 +2,11 @@
   "name": "felix-messenger-bot",
   "version": "1.0.0",
   "description": "FELIX Messenger bot with a two-session web control panel",
-  "main": "index.js",
+  "main": "FELIX/index.js",
   "scripts": {
     "start": "node panel.js",
     "start:bot": "node FELIX/index.js",
+    "check": "node -c FELIX/index.js && node -c panel.js",
     "test": "node --test FELIX/tests/*.test.js"
   },
   "dependencies": {
