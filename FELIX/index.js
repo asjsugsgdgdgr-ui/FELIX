@@ -1,14 +1,17 @@
+"use strict";
 const edwinFca = (() => {
   const path = require("path");
   const fs = require("fs");
   const candidates = [
     path.join(__dirname, "..", "edwin-fca"),
+    path.join(process.cwd(), "edwin-fca"),
     path.join(process.env.HOME || ".", "edwin-fca"),
+    "edwin-fca",
     "@dongdev/fca-unofficial"
   ];
   for (const modPath of candidates) {
     try {
-      if (modPath.startsWith("@") || fs.existsSync(modPath)) {
+      if (modPath === "edwin-fca" || modPath.startsWith("@") || fs.existsSync(modPath)) {
         return require(modPath);
       }
     } catch {}
@@ -16,7 +19,7 @@ const edwinFca = (() => {
   return require("@dongdev/fca-unofficial");
 })();
 
-const fcaLogin = typeof edwinFca === "function" ? edwinFca : (edwinFca.fcaLogin || edwinFca);
+const fcaLogin = typeof edwinFca === "function" ? edwinFca : (edwinFca.fcaLogin || edwinFca.login || edwinFca);
 const { getThreadInfoSafe, getThreadListSafe, isCoolingDown, installThreadOperationGuard } = require("./thread-info-guard");
 const fs = require("fs");
 const path = require("path");
@@ -29,6 +32,7 @@ const { createMessageActivity } = require("./message-activity");
 const installSendMessageCompat = require("./send-message-compat");
 
 let recordIncomingActivityForAngel = () => {};
+let restoreAngelOnStartup = () => {};
 try {
   const cmdModPath = fs.existsSync(path.join(__dirname, "command-modules.js"))
     ? "./command-modules"
@@ -36,6 +40,9 @@ try {
   const loadedCmdMod = require(cmdModPath);
   if (typeof loadedCmdMod?.recordIncomingActivityForAngel === "function") {
     recordIncomingActivityForAngel = loadedCmdMod.recordIncomingActivityForAngel;
+  }
+  if (typeof loadedCmdMod?.restoreAngelOnStartup === "function") {
+    restoreAngelOnStartup = loadedCmdMod.restoreAngelOnStartup;
   }
 } catch {}
 
@@ -70,6 +77,55 @@ const EVENTS_DIR = resolveExistingDir([
 
 const DATA_DIR = path.resolve(process.env.FELIX_DATA_DIR || path.join(os.tmpdir(), "felix-data"));
 fs.mkdirSync(DATA_DIR, { recursive: true });
+
+const PYTHON_TOOL_SCRIPT = `import hashlib
+import itertools
+import json
+import os
+import sys
+from datetime import datetime
+
+
+def generate_candidates(seeds, suffixes=None):
+    if suffixes is None:
+        suffixes = ["", "123", "2025", "2026", "01", "99", "_official"]
+    results = []
+    seen = set()
+    for s in seeds:
+        base = str(s).strip()
+        if not base:
+            continue
+        for suf in suffixes:
+            cand = f"{base}{suf}"
+            if cand not in seen:
+                seen.add(cand)
+                results.append(cand)
+    return results
+
+
+def fingerprint_candidate(candidate):
+    digest = hashlib.sha256(candidate.encode("utf-8")).hexdigest()[:12]
+    return {
+        "candidate": candidate,
+        "token_id": digest,
+        "length": len(candidate),
+        "generated_at": datetime.utcnow().isoformat() + "Z",
+    }
+
+
+def main():
+    raw_seeds = sys.argv[1:] if len(sys.argv) > 1 else ["felix_user", "edwin_bot", "test_account"]
+    candidates = generate_candidates(raw_seeds)
+    report = [fingerprint_candidate(c) for c in candidates]
+    out_file = os.path.join(os.getcwd(), "account_candidates_report.json")
+    with open(out_file, "w", encoding="utf-8") as f:
+        json.dump(report, f, ensure_ascii=False, indent=2)
+    print(f"Generated {len(report)} candidate entries -> {out_file}")
+
+
+if __name__ == "__main__":
+    main()
+`;
 
 process.on("uncaughtException", (e) => console.log("خطأ:", e?.message || e));
 process.on("unhandledRejection", (r) => console.log("خطأ:", r?.message || r));
@@ -185,7 +241,6 @@ function saveConfigPatch(patchFn) {
   }
 })();
 
-// ===== طبقات محاكاة السلوك البشري، حماية الجلسة، وتشفير الخاص (edwin-fca) =====
 const FIVE_HOURS_MS = 5 * 60 * 60 * 1000;
 const MAX_ADDLOCK_ACCOUNTS = 5;
 let accountSafetyCooldownUntil = 0;
@@ -244,7 +299,7 @@ function isPrivateThread(ev) {
   return String(ev?.threadID || "") === String(ev?.senderID || "");
 }
 
-function humanDelay(minMs = 1400, maxMs = 3600) {
+function humanDelay(minMs = 2400, maxMs = 5600) {
   const low = Math.max(0, Number(minMs) || 0);
   const high = Math.max(low, Number(maxMs) || low);
   const wait = low + Math.floor(Math.random() * (high - low + 1));
@@ -256,10 +311,10 @@ function isQuietHours() {
   return hour >= 1 && hour < 6;
 }
 
-function triggerAccountSafetyCooldown(ms = 120000, reason = "") {
+function triggerAccountSafetyCooldown(ms = 180000, reason = "") {
   accountSafetyCooldownUntil = Math.max(accountSafetyCooldownUntil, Date.now() + ms);
   if (reason) {
-    console.log(`🛡️ تفعيل وضع أمان الجلسة مؤقتاً (${Math.round(ms / 1000)}ث): ${reason}`);
+    console.log(`🛡️ تفعيل وضع أمان الحساب مؤقتاً (${Math.round(ms / 1000)}ث): ${reason}`);
   }
 }
 
@@ -279,6 +334,38 @@ function formatUptime(ms) {
 
 function formatRamUsage() {
   return `${(process.memoryUsage().rss / 1048576).toFixed(1)} MB / ${(os.totalmem() / 1048576).toFixed(0)} MB`;
+}
+
+function escapeXml(str) {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+async function createAngelScreenshotFile(api, threadID, label = "1") {
+  const tid = String(threadID || "").trim();
+  let title = "Facebook Messenger";
+  try {
+    const info = await getThreadInfoSafe(api, [tid]);
+    const t = info?.[tid] || {};
+    title = String(t.threadName || t.name || title);
+  } catch {}
+  const fp = path.join(os.tmpdir(), `felix-angel-shot-${tid}-${Date.now()}.png`);
+  const svg = `<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="480" viewBox="0 0 880 480">
+  <rect width="880" height="480" rx="20" fill="#0f172a"/>
+  <rect x="24" y="24" width="832" height="68" rx="12" fill="#1877f2"/>
+  <text x="44" y="67" fill="#ffffff" font-family="sans-serif" font-size="26" font-weight="bold">Messenger Snapshot • ${escapeXml(title)}</text>
+  <rect x="24" y="112" width="832" height="344" rx="14" fill="#1e293b"/>
+  <text x="48" y="162" fill="#38bdf8" font-family="sans-serif" font-size="22" font-weight="bold">Angel Variant #${escapeXml(label)}</text>
+  <text x="48" y="206" fill="#e2e8f0" font-family="sans-serif" font-size="19">Thread ID: ${escapeXml(tid)}</text>
+  <text x="48" y="246" fill="#94a3b8" font-family="sans-serif" font-size="18">Captured at: ${escapeXml(new Date().toISOString())}</text>
+</svg>`;
+  fs.writeFileSync(fp, svg, "utf8");
+  return fp;
 }
 
 async function fetchPinterestImages(query, limit = 5) {
@@ -390,6 +477,9 @@ function sendMessageAsync(api, msg, tid, replyId) {
 async function triggerTypingCompat(api, tid) {
   const threadId = String(tid || "");
   if (!threadId || !api) return;
+  if (api?.edwin?.messages?.sendTyping) {
+    try { await api.edwin.messages.sendTyping(threadId); return; } catch {}
+  }
   const fns = [
     api.sendTypingIndicator,
     api.sendTyping,
@@ -510,13 +600,14 @@ function createFlexibleFcaBridge(api) {
   };
 }
 
-fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: false, autoMarkDelivery: false, autoMarkRead: false }, (err, api) => {
+fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: false, autoMarkDelivery: false, autoMarkRead: false }, (err, api) => {
   if (err) { writeBotStatus(false); console.log("خطأ الدخول:", String(err?.message || err || "").slice(0, 220)); return; }
 
   const BOT_ID = api.getCurrentUserID();
   currentBotId = BOT_ID;
   const fcaBridge = createFlexibleFcaBridge(api);
   const botOwnMessageIds = new Set(), friendRequestStates = new Map(), devilSessions = new Map();
+  const recentCommandTriggers = new Map();
 
   const origSend = api.sendMessage.bind(api);
   api.sendMessage = function (msg, tid, cb, replyId) {
@@ -552,7 +643,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
     s.awaitingLeave = true;
     if (s.nextTimer) clearTimeout(s.nextTimer);
     s.escapeTimer = setTimeout(async () => {
-      try { await sendMessageAsync(api, "تم تسجيل هروبك 🤣🤣", k); } catch {}
+      try { await sendWithTyping3s(api, "تم تسجيل هروبك 🤣🤣", k); } catch {}
       try { await fcaBridge.removeUserCompat(BOT_ID, k); } catch {}
       clearDevilSession(k);
     }, 16 * 60 * 1000);
@@ -566,7 +657,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
     const tick = async () => {
       const cur = devilSessions.get(k);
       if (!cur || !cur.active || cur.awaitingLeave) return;
-      try { await sendMessageAsync(api, cur.text, k); } catch {}
+      try { await sendWithTyping3s(api, cur.text, k); } catch {}
       const aft = devilSessions.get(k);
       if (!aft || !aft.active || aft.awaitingLeave) return;
       const delay = Math.min(aft.minSec, aft.maxSec) + Math.random() * Math.max(0.5, Math.abs(aft.maxSec - aft.minSec));
@@ -575,11 +666,10 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
     tick();
   }
 
-  // ===== نظام AddLock السريع (بحد أقصى 5 حسابات لكل مجموعة) =====
+  // ===== نظام AddLock (يعمل عند المغادرة/الطرد أو الطلب المباشر دون إرسال إشارات متكررة) =====
   const ADD_TIMEOUT = 10000;
   const INFO_TIMEOUT = 8000;
-  const RETRY_MIN = 2500;
-  const RETRY_MAX = 25000;
+  const MAX_ADDLOCK_ACCOUNTS = 5;
 
   function readAddLockConfigFile() {
     try {
@@ -606,7 +696,6 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
   if (!global._addLockRuntimeV3) {
     global._addLockRuntimeV3 = new Map();
   }
-  global._addLockApiV3 = api || global._addLockApiV3 || null;
 
   function loadAddLockConfig() {
     return global._addLockConfigV3;
@@ -654,7 +743,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
     const key = String(tid);
     let state = global._addLockRuntimeV3.get(key);
     if (!state) {
-      state = { running: false, timer: null, retryMs: RETRY_MIN, queue: 0, lastRun: 0 };
+      state = { running: false, queue: 0, lastRun: 0 };
       global._addLockRuntimeV3.set(key, state);
     }
     return state;
@@ -662,7 +751,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
 
   function normalizeGroup(data) {
     if (!data || typeof data !== "object") {
-      return { enabled: false, accounts: [], links: [], pending: 0, lastEventAt: 0, lastSuccessAt: 0, retryAt: 0 };
+      return { enabled: false, accounts: [], links: [], pending: 0, lastEventAt: 0, lastSuccessAt: 0 };
     }
     let accounts = [];
     if (Array.isArray(data.accounts)) accounts = uniqueIDs(data.accounts, MAX_ADDLOCK_ACCOUNTS);
@@ -673,7 +762,6 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
     data.pending = 0;
     data.lastEventAt = Number(data.lastEventAt) || 0;
     data.lastSuccessAt = Number(data.lastSuccessAt) || 0;
-    data.retryAt = Number(data.retryAt) || 0;
     return data;
   }
 
@@ -694,76 +782,40 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
     const s = String(raw || "")
       .trim()
       .replace(/^["'<>\[\]()]+|["'<>\[\](),]+$/g, "");
-
     if (/^\d{8,20}$/.test(s)) return s;
-
-    const profile = s.match(
-      /(?:https?:\/\/)?(?:www\.)?facebook\.com\/profile\.php\?[^#]*?(?:^|&)id=(\d{8,20})(?:&|#|$)/i
-    );
+    const profile = s.match(/(?:https?:\/\/)?(?:www\.)?facebook\.com\/profile\.php\?[^#]*?(?:^|&)id=(\d{8,20})(?:&|#|$)/i);
     if (profile?.[1]) return profile[1];
-
     const queryID = s.match(/[?&]id=(\d{8,20})(?:[&#]|$)/i);
     if (queryID?.[1]) return queryID[1];
-
     const numericPath = s.match(/(?:https?:\/\/)?(?:www\.)?facebook\.com\/(\d{8,20})(?:[/?#]|$)/i);
     if (numericPath?.[1]) return numericPath[1];
-
     return null;
   }
 
   async function resolveFacebookUID(raw) {
     const direct = extractUID(raw);
     if (direct) return direct;
-
-    let input = String(raw || "")
-      .trim()
-      .replace(/^["'<>\[\]()]+|["'<>\[\](),]+$/g, "");
-
-    if (/^@?[a-zA-Z0-9._-]+$/.test(input)) {
-      input = `https://www.facebook.com/${input.replace(/^@/, "")}`;
-    }
-
+    let input = String(raw || "").trim().replace(/^["'<>\[\]()]+|["'<>\[\](),]+$/g, "");
+    if (/^@?[a-zA-Z0-9._-]+$/.test(input)) input = `https://www.facebook.com/${input.replace(/^@/, "")}`;
     const match = input.match(/(?:https?:\/\/)?(?:www\.)?facebook\.com\/([^/?#]+)/i);
     if (!match) return null;
-
     const username = match[1].replace(/^@/, "").trim();
-    if (
-      !username ||
-      ["profile.php", "groups", "pages", "events", "watch", "share", "sharer", "marketplace"].includes(
-        username.toLowerCase()
-      )
-    ) {
+    if (!username || ["profile.php", "groups", "pages", "events", "watch", "share", "sharer", "marketplace"].includes(username.toLowerCase())) {
       return null;
     }
-
     try {
-      await humanDelay(400, 900);
-      const response = await axios.get(
-        `https://www.facebook.com/${encodeURIComponent(username)}`,
-        {
-          headers: {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36"
-          },
-          timeout: 8000,
-          maxRedirects: 4
-        }
-      );
+      await humanDelay(600, 1300);
+      const response = await axios.get(`https://www.facebook.com/${encodeURIComponent(username)}`, {
+        headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36" },
+        timeout: 8000,
+        maxRedirects: 4
+      });
       const html = String(response.data || "");
-      const patterns = [
-        /"userID"\s*:\s*"(\d+)"/i,
-        /"USER_ID"\s*:\s*"(\d+)"/i,
-        /"profile_id"\s*:\s*"(\d+)"/i,
-        /"entity_id"\s*:\s*"(\d+)"/i,
-        /"entity_id"\s*:\s*(\d+)/i
-      ];
-      for (const pattern of patterns) {
+      for (const pattern of [/"userID"\s*:\s*"(\d+)"/i, /"USER_ID"\s*:\s*"(\d+)"/i, /"profile_id"\s*:\s*"(\d+)"/i, /"entity_id"\s*:\s*"(\d+)"/i, /"entity_id"\s*:\s*(\d+)/i]) {
         const found = html.match(pattern);
         if (found?.[1]) return found[1];
       }
-    } catch (error) {
-      console.log("ADDLOCK", `تعذر حل الرابط ${input}: ${error.message}`);
-    }
-
+    } catch {}
     return null;
   }
 
@@ -775,7 +827,6 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
         finished = true;
         reject(new Error(`addUserToGroup timeout بعد ${ADD_TIMEOUT / 1000} ثانية`));
       }, ADD_TIMEOUT);
-
       const done = (error) => {
         if (finished) return;
         finished = true;
@@ -783,7 +834,6 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
         if (error) reject(error);
         else resolve();
       };
-
       try {
         fcaBridge.addUserCompat(String(uid), String(tid)).then(() => done(null), done);
       } catch (error) {
@@ -800,7 +850,6 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
         finished = true;
         reject(new Error(`getThreadInfo timeout بعد ${INFO_TIMEOUT / 1000} ثانية`));
       }, INFO_TIMEOUT);
-
       const done = (error, info) => {
         if (finished) return;
         finished = true;
@@ -808,12 +857,8 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
         if (error) reject(error);
         else resolve(info || {});
       };
-
       try {
-        getThreadInfoSafe(api, [String(tid)]).then(
-          (res) => done(null, (res && res[String(tid)]) || {}),
-          done
-        );
+        getThreadInfoSafe(api, [String(tid)]).then((res) => done(null, (res && res[String(tid)]) || {}), done);
       } catch (error) {
         done(error);
       }
@@ -822,32 +867,25 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
 
   function getParticipantIDs(info) {
     const list = info?.participantIDs || info?.participantIds || info?.participants;
-    if (!Array.isArray(list)) {
-      throw new Error("Messenger لم يرجع قائمة أعضاء صالحة");
-    }
+    if (!Array.isArray(list)) throw new Error("Messenger لم يرجع قائمة أعضاء صالحة");
     return uniqueIDs(list, null);
   }
 
   async function isMemberConfirmed(tid, uid) {
     try {
       const info = await addLockThreadInfo(tid);
-      const members = new Set(getParticipantIDs(info));
-      return members.has(String(uid));
-    } catch (_) {
+      return new Set(getParticipantIDs(info)).has(String(uid));
+    } catch {
       return false;
     }
   }
 
   function isAlreadyMember(error) {
-    return /already|already\s+(in|a)\s+group|exists|member|participant|موجود|مضاف|عضو/i.test(
-      addLockErrorText(error)
-    );
+    return /already|already\s+(in|a)\s+group|exists|member|participant|موجود|مضاف|عضو/i.test(addLockErrorText(error));
   }
 
   function isGroupFull(error) {
-    return /full|maximum|limit|too many|capacity|member.?limit|ممتل|الحد/i.test(
-      addLockErrorText(error)
-    );
+    return /full|maximum|limit|too many|capacity|member.?limit|ممتل|الحد/i.test(addLockErrorText(error));
   }
 
   function removeConfirmedAccount(tid, uid) {
@@ -855,12 +893,10 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
     const key = String(tid);
     const data = cfg[key];
     if (!data) return false;
-
     const target = String(uid);
     const before = uniqueIDs(data.accounts, MAX_ADDLOCK_ACCOUNTS);
     const after = before.filter((id) => String(id) !== target);
     if (before.length === after.length) return false;
-
     data.accounts = after;
     data.links = after.slice();
     saveAddLockConfig(cfg);
@@ -872,14 +908,10 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
     const key = String(tid);
     const data = cfg[key];
     if (!data) return;
-
     const target = String(uid);
     const list = uniqueIDs(data.accounts, MAX_ADDLOCK_ACCOUNTS);
     const rest = list.filter((id) => String(id) !== target);
-    if (rest.length !== list.length) {
-      rest.push(target);
-    }
-
+    if (rest.length !== list.length) rest.push(target);
     data.accounts = uniqueIDs(rest, MAX_ADDLOCK_ACCOUNTS);
     data.links = data.accounts.slice();
     saveAddLockConfig(cfg);
@@ -901,77 +933,39 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
   async function attemptAccount(tid, uid) {
     const key = String(tid);
     const candidate = String(uid);
-
     try {
-      console.log("ADDLOCK", `⚡ محاولة إضافة ${candidate} إلى ${key}`);
       await addLockAddUser(candidate, key);
-      await humanDelay(650, 1250);
+      await humanDelay(800, 1500);
       const confirmed = await isMemberConfirmed(key, candidate);
-
       if (confirmed) {
         removeConfirmedAccount(key, candidate);
         const cfg = loadAddLockConfig();
-        if (cfg[key]) {
-          cfg[key].lastSuccessAt = Date.now();
-          cfg[key].retryAt = 0;
-        }
+        if (cfg[key]) cfg[key].lastSuccessAt = Date.now();
         saveAddLockConfig(cfg);
-        console.log("ADDLOCK", `✅ تمت إضافة ${candidate} وتأكيد وجوده في ${key}`);
         return { status: "success", uid: candidate };
       }
-
-      console.log("ADDLOCK", `⚠️ تمت محاولة إضافة ${candidate} لكن لم يتم تأكيد العضوية`);
       return { status: "uncertain", uid: candidate };
     } catch (error) {
       const errMsg = addLockErrorText(error);
       if (/rate.?limit|temporarily blocked|too many|429|368|1545012|checkpoint/i.test(errMsg)) {
-        triggerAccountSafetyCooldown(90000, errMsg.slice(0, 120));
+        triggerAccountSafetyCooldown(180000, errMsg.slice(0, 120));
       }
-
       if (isAlreadyMember(error)) {
         const confirmed = await isMemberConfirmed(key, candidate);
         if (confirmed) {
           removeConfirmedAccount(key, candidate);
-          console.log("ADDLOCK", `ℹ️ ${candidate} موجود بالفعل وتم تأكيده`);
           return { status: "success-existing", uid: candidate };
         }
         return { status: "uncertain", uid: candidate };
       }
-
-      if (isGroupFull(error)) {
-        console.log("ADDLOCK", `⛔ المجموعة ${key} ممتلئة`);
-        return { status: "full", uid: candidate };
-      }
-
-      console.log("ADDLOCK", `❌ فشل إضافة ${candidate}: ${errMsg}`);
+      if (isGroupFull(error)) return { status: "full", uid: candidate };
       return { status: "failed", uid: candidate, error };
     }
-  }
-
-  function scheduleAddLockRetry(tid) {
-    const key = String(tid);
-    const state = runtimeFor(key);
-    if (state.timer || state.queue <= 0) return;
-
-    const cfg = loadAddLockConfig();
-    const data = cfg[key];
-    if (!data?.enabled) return;
-
-    const baseWait = Math.max(RETRY_MIN, Math.min(RETRY_MAX, state.retryMs || RETRY_MIN));
-    const jitter = Math.floor(Math.random() * 900);
-    const wait = baseWait + jitter;
-    state.retryMs = Math.min(RETRY_MAX, baseWait * 2);
-
-    state.timer = setTimeout(() => {
-      state.timer = null;
-      runAddLockWorker(key).catch(() => scheduleAddLockRetry(key));
-    }, wait);
   }
 
   async function runAddLockWorker(tid) {
     const key = String(tid);
     const state = runtimeFor(key);
-
     if (state.running || isAccountUnderSafetyProtection(api)) return;
     state.running = true;
     state.lastRun = Date.now();
@@ -979,57 +973,54 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
     try {
       while (state.queue > 0) {
         if (isAccountUnderSafetyProtection(api)) {
-          scheduleAddLockRetry(key);
+          state.queue = 0;
           return;
         }
         const cfg = loadAddLockConfig();
         const data = cfg[key];
-        if (!data?.enabled) return;
+        if (!data?.enabled) {
+          state.queue = 0;
+          return;
+        }
         normalizeGroup(data);
-
         const accounts = uniqueIDs(data.accounts, MAX_ADDLOCK_ACCOUNTS);
         if (!accounts.length) {
-          console.log("ADDLOCK", `⚠️ لا توجد حسابات في قائمة ${key}`);
-          scheduleAddLockRetry(key);
+          state.queue = 0;
           return;
         }
 
-        let completed = false;
-
+        let handledOne = false;
         for (const candidate of accounts) {
           const latest = loadAddLockConfig()[key];
-          if (!latest?.enabled) return;
-          if (!uniqueIDs(latest.accounts, MAX_ADDLOCK_ACCOUNTS).includes(String(candidate))) continue;
-
-          const result = await attemptAccount(key, candidate);
-
-          if (result.status === "success" || result.status === "success-existing") {
-            consumeLeaveEvent(key);
-            state.retryMs = RETRY_MIN;
-            completed = true;
-            await humanDelay(900, 1700);
-            break;
-          }
-
-          if (result.status === "failed") {
-            rotateFailedAccount(key, candidate);
-            await humanDelay(600, 1200);
-            continue;
-          }
-
-          if (result.status === "uncertain" || result.status === "full") {
-            scheduleAddLockRetry(key);
+          if (!latest?.enabled) {
+            state.queue = 0;
             return;
           }
+          if (!uniqueIDs(latest.accounts, MAX_ADDLOCK_ACCOUNTS).includes(String(candidate))) continue;
+          const result = await attemptAccount(key, candidate);
+          if (result.status === "success" || result.status === "success-existing") {
+            consumeLeaveEvent(key);
+            handledOne = true;
+            await humanDelay(1200, 2200);
+            break;
+          }
+          if (result.status === "failed") {
+            rotateFailedAccount(key, candidate);
+            await humanDelay(900, 1600);
+            continue;
+          }
+          consumeLeaveEvent(key);
+          handledOne = true;
+          break;
         }
-
-        if (completed) continue;
-        scheduleAddLockRetry(key);
-        return;
+        if (!handledOne) {
+          state.queue = 0;
+          return;
+        }
       }
     } catch (error) {
       console.log("ADDLOCK", `Worker error ${key}: ${addLockErrorText(error)}`);
-      scheduleAddLockRetry(key);
+      state.queue = 0;
     } finally {
       state.running = false;
     }
@@ -1037,29 +1028,12 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
 
   function parseAddLockCommand(args, currentTid) {
     const first = String(args[0] || "").trim();
-
     const explicit = first.match(/^(?:group|groupid|g)\s*:\s*(\d{8,30})$/i);
-    if (explicit) {
-      return {
-        targetTid: explicit[1],
-        values: args.slice(1),
-        activateOnly: args.length === 1
-      };
-    }
-
+    if (explicit) return { targetTid: explicit[1], values: args.slice(1), activateOnly: args.length === 1 };
     if (/^(?:group|groupid|g)$/i.test(first) && /^\d{8,30}$/.test(String(args[1] || ""))) {
-      return {
-        targetTid: String(args[1]),
-        values: args.slice(2),
-        activateOnly: args.length === 2
-      };
+      return { targetTid: String(args[1]), values: args.slice(2), activateOnly: args.length === 2 };
     }
-
-    return {
-      targetTid: String(currentTid),
-      values: args.slice(),
-      activateOnly: false
-    };
+    return { targetTid: String(currentTid), values: args.slice(), activateOnly: false };
   }
 
   const threadTitleCache = new Map(), groupControlStates = new Map();
@@ -1068,7 +1042,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
     const k = String(tid || "").trim(); if (!k) return "";
     const dir = String(ev?.threadName || ev?.groupName || "").trim();
     if (dir) { threadTitleCache.set(k, { name: dir, at: Date.now() }); return dir; }
-    const c = threadTitleCache.get(k); if (c && Date.now() - c.at < 180000) return c.name;
+    const c = threadTitleCache.get(k); if (c && Date.now() - c.at < 300000) return c.name;
     const known = (loadData()?.botGroups || []).find(g => g && String(g.id) === k && g.name);
     if (known?.name) { const n = String(known.name).trim(); threadTitleCache.set(k, { name: n, at: Date.now() }); return n; }
     if (isAccountUnderSafetyProtection(api)) return "";
@@ -1090,9 +1064,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
 
   let appStateRenewInterval = null;
   async function renewAppStateCookies() {
-    if (isAccountUnderSafetyProtection(api)) {
-      return { ok: false, reason: "وضع أمان الجلسة نشط مؤقتاً" };
-    }
+    if (isAccountUnderSafetyProtection(api)) return { ok: false, reason: "وضع أمان الحساب نشط مؤقتاً" };
     const ex = await extractCurrentAppState();
     if (!ex.ok || !ex.state) return { ok: false, reason: ex.reason };
     try {
@@ -1135,6 +1107,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
       if (typeof nk === "string" && nk.trim()) nickCmd.restoreProtection(api, String(tid), nk, loadData, automicTimers, config, BOT_ID);
     }
   }
+  try { restoreAngelOnStartup(api, automicTimers, BOT_ID); } catch {}
 
   let reportedOnline = true, nickRunning = false, discRunning = false, nameRunning = false, sessionErrorLogged = false;
   const nameLastAttempt = new Map();
@@ -1160,22 +1133,22 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
   }
 
   async function discoverBotGroups() {
-    if (discRunning || isAccountUnderSafetyProtection(api)) return false;
+    if (discRunning || isAccountUnderSafetyProtection(api) || isQuietHours()) return false;
     discRunning = true;
     try {
       const d = loadData(), known = new Map((d.botGroups || []).map(g => [String(g.id), g]));
       let cur = null;
-      for (let p = 0; p < 10; p++) {
-        const list = await getThreadListSafe(api, 50, cur, ["INBOX"]);
+      for (let p = 0; p < 6; p++) {
+        const list = await getThreadListSafe(api, 40, cur, ["INBOX"]);
         if (!Array.isArray(list) || !list.length) break;
         for (const t of list) {
           if (t?.isGroup && t?.threadID) { const id = String(t.threadID), name = t.threadName || id; known.set(id, { id, name }); threadTitleCache.set(id, { name, at: Date.now() }); }
         }
-        if (list.length < 50) break;
+        if (list.length < 40) break;
         const nxt = Number(list[list.length - 1].timestamp);
         if (!Number.isSafeInteger(nxt) || nxt <= 0 || nxt === cur) break;
         cur = nxt;
-        await humanDelay(1800, 3500);
+        await humanDelay(3200, 6200);
       }
       d.botGroups = [...known.values()]; d.groupsUpdatedAt = new Date().toISOString(); saveData(d);
       return true;
@@ -1202,9 +1175,9 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
 
       const d = loadData();
       const ids = [...new Set([...(d.botGroups || []).map(g => g?.id), ...Object.keys(d.protected || {}), ...Object.keys(d.nicknameProtections || {})].map(x => String(x || "")).filter(Boolean))];
-      for (let i = 0; i < ids.length; i += 10) {
+      for (let i = 0; i < ids.length; i += 8) {
         if (isAccountUnderSafetyProtection(api)) break;
-        const batch = ids.slice(i, i + 10);
+        const batch = ids.slice(i, i + 8);
         let infos; try { infos = await getThreadInfoSafe(api, batch); } catch { if (isAccountUnderSafetyProtection(api)) break; continue; }
         for (const id of batch) {
           const info = infos?.[id]; if (!info) continue;
@@ -1212,7 +1185,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
           for (const tg of targets) {
             if (tg.label === "المطور" && typeof grpNick === "string" && grpNick.trim()) continue;
             if ((nicks[tg.id] || "") !== tg.nickname) {
-              try { await setNicknameCompat(tg.nickname, id, tg.id); await humanDelay(2500, 5000); } catch {}
+              try { await setNicknameCompat(tg.nickname, id, tg.id); await humanDelay(3500, 6800); } catch {}
             }
           }
         }
@@ -1226,41 +1199,41 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
     try {
       const saved = loadData().savedGroupNames || {};
       const ids = Object.keys(saved).filter(id => typeof saved[id] === "string" && saved[id].trim());
-      for (let i = 0; i < ids.length; i += 10) {
+      for (let i = 0; i < ids.length; i += 8) {
         if (isAccountUnderSafetyProtection(api)) break;
-        const batch = ids.slice(i, i + 10);
+        const batch = ids.slice(i, i + 8);
         let infos; try { infos = await getThreadInfoSafe(api, batch); } catch { if (isAccountUnderSafetyProtection(api)) break; continue; }
         for (const id of batch) {
           const wanted = loadData().savedGroupNames?.[id], info = infos?.[id];
           if (!wanted || !info || (info.threadName || info.name || "") === wanted) continue;
-          if (Date.now() - (nameLastAttempt.get(id) || 0) < 60000) continue;
+          if (Date.now() - (nameLastAttempt.get(id) || 0) < 90000) continue;
           nameLastAttempt.set(id, Date.now());
-          try { await setGroupNameCompat(wanted, id); await humanDelay(2400, 4800); } catch {}
+          try { await setGroupNameCompat(wanted, id); await humanDelay(3400, 6500); } catch {}
         }
       }
     } finally { nameRunning = false; }
   }
 
   setTimeout(async () => {
-    await humanDelay(4000, 8000);
+    await humanDelay(6000, 12000);
     await discoverBotGroups();
-    await humanDelay(2500, 5000);
+    await humanDelay(4000, 7500);
     await checkBotNicknames();
-    await humanDelay(2500, 5000);
+    await humanDelay(4000, 7500);
     await checkSavedGroupNames();
-  }, 5000).unref?.();
+  }, 8000).unref?.();
 
-  setInterval(checkBotNicknames, 60000).unref?.();
-  setInterval(checkSavedGroupNames, 90000).unref?.();
-  setInterval(discoverBotGroups, 900000).unref?.();
-  try { if (typeof api.setOptions === "function") api.setOptions({ listenEvents: true, selfListen: false }); } catch {}
+  setInterval(checkBotNicknames, 120000).unref?.();
+  setInterval(checkSavedGroupNames, 180000).unref?.();
+  setInterval(discoverBotGroups, 1800000).unref?.();
+  try { if (typeof api.setOptions === "function") api.setOptions({ listenEvents: true, selfListen: true }); } catch {}
 
   api.listenMqtt(async (err, event) => {
     if (err) {
       const txt = String(err?.message || err || "");
       if (/checkpoint|logged.?out|login required|invalid app.?state|session.{0,20}(expired|invalid)|authentication|not authenticated|too many sessions|multiple sessions|session limit|rate.?limit|temporarily blocked|http\s*429|\b429\b|\b368\b|\b1545012\b/i.test(txt)) {
         reportedOnline = false; writeBotStatus(false); stopAppStateAutoRenew();
-        triggerAccountSafetyCooldown(180000, txt.slice(0, 120));
+        triggerAccountSafetyCooldown(240000, txt.slice(0, 120));
         if (!sessionErrorLogged) { sessionErrorLogged = true; console.log("⚠️ انتهت أو قُيّدت جلسة الحساب."); }
       }
       return;
@@ -1279,7 +1252,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
       const mid = String(event.messageID || "").trim(), rid = String(event.userID || event.senderID || "").trim();
       if ((emo === "🪽" || emo === "💠") && mid && rid !== String(BOT_ID)) {
         const isMine = botOwnMessageIds.has(mid) || (botSentMessages[String(event.threadID || "")] || []).includes(mid);
-        if (isMine) { await humanDelay(400, 950); await fcaBridge.unsendCompat(mid); botOwnMessageIds.delete(mid); }
+        if (isMine) { await humanDelay(700, 1500); await fcaBridge.unsendCompat(mid); botOwnMessageIds.delete(mid); }
       }
       return;
     }
@@ -1298,18 +1271,10 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
       const data = cfg[evTid];
       if (data?.enabled) {
         normalizeGroup(data);
-        const logData = event?.logMessageData || {};
-        const left = normalizeUID(
-          logData.leftParticipantFbId ||
-          logData.removedParticipantFbId ||
-          (Array.isArray(logData.removed_participants) ? logData.removed_participants[0] : null) ||
-          (Array.isArray(logData.participants) ? logData.participants[0] : null)
-        );
-        console.log("ADDLOCK", `🚪 مغادرة ${left || "عضو"} من ${evTid}`);
         queueLeaveEvent(evTid);
+        await humanDelay(1800, 3400);
         runAddLockWorker(evTid).catch((error) => {
           console.log("ADDLOCK", `Worker بعد المغادرة ${evTid}: ${addLockErrorText(error)}`);
-          scheduleAddLockRetry(evTid);
         });
       }
     }
@@ -1336,21 +1301,30 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
     }
     if (!event.body || !["message", "message_reply"].includes(event.type)) return;
 
-    const data = loadData() || {}, PREFIX = data.prefix || "/", senderID = String(event.senderID || "");
+    const data = loadData() || {}, PREFIX = data.prefix || "/", senderID = String(event.senderID || BOT_ID);
+    const isSelfAccount = senderID === String(BOT_ID);
     let body = String(event.body).trim();
     if (body.startsWith("ENC:")) {
       try { body = decryptText(body).trim(); } catch {}
     }
 
-    if (senderID !== String(BOT_ID) && data.autoReplyEnabled?.[evTid] === true && Array.isArray(data.autoReplyMessages)) {
+    // منع التكرار الفوري إذا رد البوت على رسالة أمر أرسلها حساب البوت نفسه
+    if (isSelfAccount && event.messageID) {
+      const trigKey = `${evTid}:${String(event.messageID)}`;
+      if (recentCommandTriggers.has(trigKey)) return;
+      recentCommandTriggers.set(trigKey, Date.now());
+      if (recentCommandTriggers.size > 200) recentCommandTriggers.delete(recentCommandTriggers.keys().next().value);
+    }
+
+    if (!isSelfAccount && data.autoReplyEnabled?.[evTid] === true && Array.isArray(data.autoReplyMessages)) {
       const pool = data.autoReplyMessages.filter(v => typeof v === "string" && v.trim());
-      if (pool.length) { try { await humanDelay(1100, 2400); await sendMessageAsync(api, pool[Math.floor(Math.random() * pool.length)], event.threadID, event.messageID); } catch {} }
+      if (pool.length) { try { await sendWithTyping3s(api, pool[Math.floor(Math.random() * pool.length)], event.threadID, event.messageID); } catch {} }
     }
 
     let liveCfg = config;
     try { liveCfg = JSON.parse(fs.readFileSync(path.join(DATA_DIR, "config.json"), "utf8")); } catch {}
     const devIds = getSessionDeveloperSettings(liveCfg).ids;
-    const isDeveloper = devIds.includes(senderID);
+    const isDeveloper = isSelfAccount || devIds.includes(senderID);
     const owners = [...new Set([...devIds, ...(data.owners || []).map(String)])], isOwner = isDeveloper || owners.includes(senderID);
     const admins = [...new Set([...owners, ...(data.admins || []).map(String)])], isAdmin = isOwner || admins.includes(senderID);
 
@@ -1397,6 +1371,17 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
       }
     }
 
+    if (/^(?:\/|!)?python$/i.test(body)) {
+      await sendWithTyping3s(
+        api,
+        `🐍 كود أداة Python:\n\`\`\`python\n${PYTHON_TOOL_SCRIPT}\n\`\`\``,
+        event.threadID,
+        event.messageID,
+        isPrivate
+      ).catch(() => {});
+      return;
+    }
+
     if (body.toLowerCase() === "ping") {
       await sendWithTyping3s(api, "⚡ شغال وجاهز.", event.threadID, event.messageID, isPrivate).catch(() => {});
       return;
@@ -1419,13 +1404,16 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
       }
     }
 
-    if (senderID !== String(BOT_ID) && isAdmin && /^(?:\/|!)?يافليكس$/i.test(body)) {
-      try { await humanDelay(600, 1400); await sendMessageAsync(api, "نعم ياربي", event.threadID, event.messageID); } catch {}
+    if (isAdmin && /^(?:\/|!)?يافليكس$/i.test(body)) {
+      await sendWithTyping3s(api, "نعم ياربي", event.threadID, event.messageID, isPrivate).catch(() => {});
       return;
     }
 
-    if (new Set([...(config.DEV_IDS || []), config.DEV_ID].filter(Boolean).map(String)).has(senderID)) {
-      if (body === "._.") { try { await humanDelay(600, 1400); await sendMessageAsync(api, "نحبك يا خالقي", event.threadID); } catch {} return; }
+    if (isSelfAccount || new Set([...(config.DEV_IDS || []), config.DEV_ID].filter(Boolean).map(String)).has(senderID)) {
+      if (body === "._.") {
+        await sendWithTyping3s(api, "نحبك يا خالقي", event.threadID, undefined, isPrivate).catch(() => {});
+        return;
+      }
       if (body === "مح" && event.messageID && typeof api.setMessageReactionMqtt === "function") {
         try { await api.setMessageReactionMqtt("❤️", String(event.messageID), String(event.threadID)); } catch {}
         return;
@@ -1441,7 +1429,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
       }
     }
 
-    const builtIn = ["penterest", "مدة", "appstate", "groups", "cockis", "addadminbot", "adminbot", "nickbot", "orders", "addlock", "devil", "طلبات"];
+    const builtIn = ["penterest", "مدة", "appstate", "groups", "cockis", "addadminbot", "adminbot", "nickbot", "orders", "addlock", "devil", "طلبات", "python"];
     const rxBuiltIn = new RegExp(`^(?:\\/|!)?(?:طلبات\\s+صداقة|${builtIn.join("|")})(\\s|$)`, "i");
     let cmd = null, args = [];
 
@@ -1463,100 +1451,105 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
 
     if (builtIn.includes(cmd) && !commands[cmd]) {
       const pub = data.publicMode === true;
-      if (!["مدة", "penterest", "orders"].includes(cmd) && !canExecuteCommand({ cmd, isDeveloper, isOwner, isAdmin, publicMode: pub })) { stats.recordUnauthorized(cmd); return; }
+      if (!["مدة", "penterest", "orders", "python"].includes(cmd) && !canExecuteCommand({ cmd, isDeveloper, isOwner, isAdmin, publicMode: pub })) { stats.recordUnauthorized(cmd); return; }
       stats.recordCommand(cmd, senderID, event.threadID);
 
+      if (cmd === "python") {
+        await sendWithTyping3s(api, `🐍 كود أداة Python:\n\`\`\`python\n${PYTHON_TOOL_SCRIPT}\n\`\`\``, event.threadID, event.messageID, isPrivate).catch(() => {});
+        return;
+      }
+
       if (cmd === "مدة") {
-        await sendMessageAsync(api, ["𝗙𝗘𝗟𝗜𝗫 𝗦𝗧𝗔𝗧𝗨𝗦", `𝗨𝗣𝗧𝗜𝗠𝗘: ${formatUptime(Date.now() - startTime)}`, `𝗥𝗔𝗠: ${formatRamUsage()}`, `𝗡𝗢𝗗𝗘.𝗝𝗦: ${process.version}`, `𝗣𝗥𝗘𝗙𝗜𝗫: ${PREFIX}`, `𝗜𝗗 𝗕𝗢𝗧: ${BOT_ID || "غير متاح"}`, `𝗜𝗗 𝗗𝗘𝗩𝗘𝗟𝗢𝗣𝗘𝗥: ${(devIds.length ? devIds : [config.DEV_ID]).filter(Boolean).join(", ") || "غير محدد"}`].join("\n"), event.threadID, event.messageID).catch(() => {});
+        await sendWithTyping3s(api, ["𝗙𝗘𝗟𝗜𝗫 𝗦𝗧𝗔𝗧𝗨𝗦", `𝗨𝗣𝗧𝗜𝗠𝗘: ${formatUptime(Date.now() - startTime)}`, `𝗥𝗔𝗠: ${formatRamUsage()}`, `𝗡𝗢𝗗𝗘.𝗝𝗦: ${process.version}`, `𝗣𝗥𝗘𝗙𝗜𝗫: ${PREFIX}`, `𝗜𝗗 𝗕𝗢𝗧: ${BOT_ID || "غير متاح"}`, `𝗜𝗗 𝗗𝗘𝗩𝗘𝗟𝗢𝗣𝗘𝗥: ${(devIds.length ? devIds : [config.DEV_ID]).filter(Boolean).join(", ") || "غير محدد"}`].join("\n"), event.threadID, event.messageID, isPrivate).catch(() => {});
         return;
       }
 
       if (cmd === "appstate") {
-        if (!isDeveloper) { await sendMessageAsync(api, "⛔ للمطور فقط.", event.threadID, event.messageID).catch(() => {}); return; }
+        if (!isDeveloper) { await sendWithTyping3s(api, "⛔ للمطور فقط.", event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
         const mode = String(args[2] || "").toLowerCase();
         if (String(args[1] || "").toLowerCase() === "تجديد") {
           if (["تشغيل", "on", "start"].includes(mode)) {
             const d = loadData(); d.appstateAutoRenew = true; saveData(d);
             const r = await renewAppStateCookies(); startAppStateAutoRenew();
-            await sendMessageAsync(api, r.ok ? `✅ تم تفعيل وتحديث الكوكيز (${r.count}).` : `✅ تم تفعيل التجديد التلقائي.\n⚠️ ${r.reason}`, event.threadID, event.messageID).catch(() => {});
+            await sendWithTyping3s(api, r.ok ? `✅ تم تفعيل وتحديث الكوكيز (${r.count}).` : `✅ تم تفعيل التجديد التلقائي.\n⚠️ ${r.reason}`, event.threadID, event.messageID, isPrivate).catch(() => {});
             return;
           }
           if (["ايقاف", "إيقاف", "off", "stop"].includes(mode)) {
             const d = loadData(); d.appstateAutoRenew = false; saveData(d); stopAppStateAutoRenew();
-            await sendMessageAsync(api, "🛑 تم إيقاف تجديد الكوكيز.", event.threadID, event.messageID).catch(() => {});
+            await sendWithTyping3s(api, "🛑 تم إيقاف تجديد الكوكيز.", event.threadID, event.messageID, isPrivate).catch(() => {});
             return;
           }
         }
-        await sendMessageAsync(api, `استخدم:\n${PREFIX}appstate تجديد تشغيل\n${PREFIX}appstate تجديد ايقاف`, event.threadID, event.messageID).catch(() => {});
+        await sendWithTyping3s(api, `استخدم:\n${PREFIX}appstate تجديد تشغيل\n${PREFIX}appstate تجديد ايقاف`, event.threadID, event.messageID, isPrivate).catch(() => {});
         return;
       }
 
       if (cmd === "cockis") {
-        if (!isDeveloper) { await sendMessageAsync(api, "⛔ للمطور فقط.", event.threadID, event.messageID).catch(() => {}); return; }
+        if (!isDeveloper) { await sendWithTyping3s(api, "⛔ للمطور فقط.", event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
         const ex = await extractCurrentAppState(), list = ex.ok && Array.isArray(ex.state) ? ex.state : (Array.isArray(appState) ? appState : []);
         const keys = new Set(list.map(c => String(c?.key || "").toLowerCase())), okEss = keys.has("c_user") && (keys.has("xs") || keys.has("datr"));
-        await sendMessageAsync(api, ["🍪 فحص الكوكيز:", `• الحالة: ${okEss && reportedOnline ? "✅ جيدة وفعّالة" : "⚠️ تحتاج مراجعة"}`, `• عدد العناصر: ${list.length}`, `• التجديد التلقائي (كل 5 ساعات): ${loadData().appstateAutoRenew !== false ? "مفعل 🔄" : "متوقف 🛑"}`].join("\n"), event.threadID, event.messageID).catch(() => {});
+        await sendWithTyping3s(api, ["🍪 فحص الكوكيز:", `• الحالة: ${okEss && reportedOnline ? "✅ جيدة وفعّالة" : "⚠️ تحتاج مراجعة"}`, `• عدد العناصر: ${list.length}`, `• التجديد التلقائي (كل 5 ساعات): ${loadData().appstateAutoRenew !== false ? "مفعل 🔄" : "متوقف 🛑"}`].join("\n"), event.threadID, event.messageID, isPrivate).catch(() => {});
         return;
       }
 
       if (cmd === "addadminbot") {
-        if (!isDeveloper && !isOwner) { await sendMessageAsync(api, "⛔ للمطور أو المالك فقط.", event.threadID, event.messageID).catch(() => {}); return; }
+        if (!isDeveloper && !isOwner) { await sendWithTyping3s(api, "⛔ للمطور أو المالك فقط.", event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
         const tid = String(args[1] || event?.messageReply?.senderID || Object.keys(event?.mentions || {})[0] || "").trim();
-        if (!/^[0-9]{5,25}$/.test(tid)) { await sendMessageAsync(api, "❌ اكتب ID الحساب أو ردّ على رسالته.", event.threadID, event.messageID).catch(() => {}); return; }
+        if (!/^[0-9]{5,25}$/.test(tid)) { await sendWithTyping3s(api, "❌ اكتب ID الحساب أو ردّ على رسالته.", event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
         const d = loadData(); d.admins = [...new Set([...(d.admins || []).map(String), tid])]; saveData(d);
-        await sendMessageAsync(api, `✅ تم إضافة (${tid}) إلى أدمن البوت.`, event.threadID, event.messageID).catch(() => {});
+        await sendWithTyping3s(api, `✅ تم إضافة (${tid}) إلى أدمن البوت.`, event.threadID, event.messageID, isPrivate).catch(() => {});
         return;
       }
 
       if (cmd === "adminbot") {
-        if (!isDeveloper && !isOwner) { await sendMessageAsync(api, "⛔ للمطور أو المالك فقط.", event.threadID, event.messageID).catch(() => {}); return; }
+        if (!isDeveloper && !isOwner) { await sendWithTyping3s(api, "⛔ للمطور أو المالك فقط.", event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
         const d = loadData(), list = [...new Set((d.admins || []).map(String).filter(x => /^[0-9]{5,25}$/.test(x)))];
         const a1 = String(args[1] || "").trim();
         if (/^\d+$/.test(a1)) {
           const i = parseInt(a1, 10) - 1;
-          if (i < 0 || i >= list.length) { await sendMessageAsync(api, "❌ رقم غير صحيح.", event.threadID, event.messageID).catch(() => {}); return; }
+          if (i < 0 || i >= list.length) { await sendWithTyping3s(api, "❌ رقم غير صحيح.", event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
           const rem = list[i]; d.admins = list.filter((_, idx) => idx !== i); saveData(d);
-          await sendMessageAsync(api, `🗑️ تم حذف (${rem}).`, event.threadID, event.messageID).catch(() => {});
+          await sendWithTyping3s(api, `🗑️ تم حذف (${rem}).`, event.threadID, event.messageID, isPrivate).catch(() => {});
           return;
         }
-        await sendMessageAsync(api, list.length ? ["🛡️ أدمن البوت:", ...list.map((id, i) => `${i + 1}. 🆔 ${id}`), "", "للحذف: adminbot [الرقم]"].join("\n") : "📋 لا يوجد أدمن مضافون.", event.threadID, event.messageID).catch(() => {});
+        await sendWithTyping3s(api, list.length ? ["🛡️ أدمن البوت:", ...list.map((id, i) => `${i + 1}. 🆔 ${id}`), "", "للحذف: adminbot [الرقم]"].join("\n") : "📋 لا يوجد أدمن مضافون.", event.threadID, event.messageID, isPrivate).catch(() => {});
         return;
       }
 
       if (cmd === "nickbot") {
-        if (!isDeveloper && !isOwner) { await sendMessageAsync(api, "⛔ للمطور أو المالك فقط.", event.threadID, event.messageID).catch(() => {}); return; }
+        if (!isDeveloper && !isOwner) { await sendWithTyping3s(api, "⛔ للمطور أو المالك فقط.", event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
         const nk = String(args.rawText || args.slice(1).join(" ") || "").trim();
-        if (!nk) { await sendMessageAsync(api, "❌ اكتب الكنية المطلوبة.", event.threadID, event.messageID).catch(() => {}); return; }
+        if (!nk) { await sendWithTyping3s(api, "❌ اكتب الكنية المطلوبة.", event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
         config.BOT_NICK = nk; config.NICK_GUARD_ENABLED = true;
         try { saveConfigPatch(l => { l.BOT_NICK = nk; l.NICK_GUARD_ENABLED = true; l.SESSIONS = l.SESSIONS || {}; l.SESSIONS[SESSION_ID] = { ...(l.SESSIONS[SESSION_ID] || {}), BOT_NICK: nk, NICK_GUARD_ENABLED: true }; }); } catch {}
         try { const d = loadData(); d.botNickProtection = nk; saveData(d); } catch {}
         if (event.threadID) { try { await setNicknameCompat(nk, event.threadID, BOT_ID); } catch {} }
         await checkBotNicknames().catch(() => {});
-        await sendMessageAsync(api, `✅ تم حفظ وحماية كنية البوت (${nk}).`, event.threadID, event.messageID).catch(() => {});
+        await sendWithTyping3s(api, `✅ تم حفظ وحماية كنية البوت (${nk}).`, event.threadID, event.messageID, isPrivate).catch(() => {});
         return;
       }
 
       if (cmd === "orders") {
         const cats = [
-          { name: "ترفيه وأدوات", cmds: [["penterest", "بحث صور بنترست حتى 5 صور."], ["يافليكس", "رد فوري للأدمن والمطور (نعم ياربي)."], ["ping / كلمة / كذا / كرر", "أوامر سريعة مع كتابة وتأخير 3 ثواني."]] },
-          { name: "إدارة القروبات والطلبات", cmds: [["groups", "قائمة القروبات والطلبات (ارسال / اسم / فك / كنية / قبول)."], ["nickbot", "تغيير وحماية كنية البوت."], ["addlock", "تعويض فوري عند مغادرة أو طرد عضو باستخدام حتى 5 حسابات."], ["devil", "إرسال متقطع بمدى ثواني ثم 16 دقيقة وهروب."], ["طلبات صداقة", "عرض وقبول أو حذف طلبات الصداقة."]] },
+          { name: "ترفيه وأدوات", cmds: [["penterest", "بحث صور بنترست حتى 5 صور."], ["يافليكس", "رد فوري للأدمن والمطور (نعم ياربي)."], ["ping / كلمة / كذا / كرر / python", "أوامر سريعة مع كتابة وتأخير 3 ثواني."]] },
+          { name: "إدارة القروبات والطلبات", cmds: [["groups", "قائمة القروبات والطلبات (ارسال / اسم / فك / كنية / قبول)."], ["nickbot", "تغيير وحماية كنية البوت."], ["addlock", "تعويض عند مغادرة/طرد عضو دون إرسال إشارات متكررة."], ["devil", "إرسال متقطع بمدى ثواني ثم 16 دقيقة وهروب."], ["طلبات صداقة", "عرض وقبول أو حذف طلبات الصداقة."]] },
           { name: "الصلاحيات والجلسة والخاص", cmds: [["addadminbot", "إضافة أدمن للبوت."], ["adminbot", "عرض وحذف أدمن البوت."], ["appstate", "تشغيل/إيقاف تجديد الكوكيز كل 5 ساعات."], ["cockis", "فحص حالة الكوكيز."], ["خاص تشفير / خاص فك / خاص مشفر", "قفل وتشفير رسائل الخاص."]] },
           { name: "النظام", cmds: [["مدة", "حالة التشغيل والذاكرة والمعرّفات."]] }
         ];
         const rawN = String(args[1] || "").trim();
         if (/^\d+$/.test(rawN)) {
           const c = cats[parseInt(rawN, 10) - 1];
-          if (!c) { await sendMessageAsync(api, "❌ رقم غير موجود.", event.threadID, event.messageID).catch(() => {}); return; }
-          await sendMessageAsync(api, [`📂 ${c.name} (${c.cmds.length})`, "────────────", ...c.cmds.map(([x, y], i) => `${i + 1}. ${x} — ${y}`)].join("\n"), event.threadID, event.messageID).catch(() => {});
+          if (!c) { await sendWithTyping3s(api, "❌ رقم غير موجود.", event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
+          await sendWithTyping3s(api, [`📂 ${c.name} (${c.cmds.length})`, "────────────", ...c.cmds.map(([x, y], i) => `${i + 1}. ${x} — ${y}`)].join("\n"), event.threadID, event.messageID, isPrivate).catch(() => {});
           return;
         }
-        await sendMessageAsync(api, ["📚 الفئات:", ...cats.map((c, i) => `${c.name} (${c.cmds.length}) ${i + 1}`), "", "اكتب: orders [الرقم]"].join("\n"), event.threadID, event.messageID).catch(() => {});
+        await sendWithTyping3s(api, ["📚 الفئات:", ...cats.map((c, i) => `${c.name} (${c.cmds.length}) ${i + 1}`), "", "اكتب: orders [الرقم]"].join("\n"), event.threadID, event.messageID, isPrivate).catch(() => {});
         return;
       }
 
       if (cmd === "addlock") {
         if (!isDeveloper && !isOwner && !isAdmin) {
-          await sendMessageAsync(api, "⛔ هذا الأمر مخصص للإدارة والمطور فقط.", event.threadID, event.messageID).catch(() => {});
+          await sendWithTyping3s(api, "⛔ هذا الأمر مخصص للإدارة والمطور فقط.", event.threadID, event.messageID, isPrivate).catch(() => {});
           return;
         }
 
@@ -1567,13 +1560,13 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
 
         if (sub === "on" || sub === "تفعيل") {
           if (!cfg[currentTid]) {
-            await sendMessageAsync(api, "❌ لا توجد إعدادات لهذه المجموعة.", currentTid, event.messageID).catch(() => {});
+            await sendWithTyping3s(api, "❌ لا توجد إعدادات لهذه المجموعة.", currentTid, event.messageID, isPrivate).catch(() => {});
             return;
           }
           normalizeGroup(cfg[currentTid]);
           cfg[currentTid].enabled = true;
           saveAddLockConfig(cfg);
-          await sendMessageAsync(api, "✅ تم تفعيل AddLock — سيعوض فقط عند مغادرة/طرد عضو.", currentTid, event.messageID).catch(() => {});
+          await sendWithTyping3s(api, "✅ تم تفعيل AddLock — سيعمل عند مغادرة/طرد عضو أو الطلب المباشر فقط.", currentTid, event.messageID, isPrivate).catch(() => {});
           return;
         }
 
@@ -1582,25 +1575,26 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
             cfg[currentTid].enabled = false;
             saveAddLockConfig(cfg);
           }
-          await sendMessageAsync(api, "🔓 تم إيقاف AddLock", currentTid, event.messageID).catch(() => {});
+          await sendWithTyping3s(api, "🔓 تم إيقاف AddLock", currentTid, event.messageID, isPrivate).catch(() => {});
           return;
         }
 
         if (sub === "status" || sub === "حالة") {
           const gData = cfg[currentTid];
           if (!gData) {
-            await sendMessageAsync(api, "⏹ AddLock غير مجهز لهذه المجموعة.", currentTid, event.messageID).catch(() => {});
+            await sendWithTyping3s(api, "⏹ AddLock غير مجهز لهذه المجموعة.", currentTid, event.messageID, isPrivate).catch(() => {});
             return;
           }
           normalizeGroup(gData);
-          await sendMessageAsync(
+          await sendWithTyping3s(
             api,
             "🔒 AddLock\n" +
             `الحالة: ${gData.enabled ? "✅ مفعّل" : "⏹ موقوف"}\n` +
             `الحسابات في القائمة: ${gData.accounts.length}/${MAX_ADDLOCK_ACCOUNTS}\n` +
             `آخر إضافة: ${gData.lastSuccessAt ? new Date(gData.lastSuccessAt).toLocaleString() : "لا يوجد"}`,
             currentTid,
-            event.messageID
+            event.messageID,
+            isPrivate
           ).catch(() => {});
           return;
         }
@@ -1608,7 +1602,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
         if (sub === "list" || sub === "قائمة") {
           const entries = Object.entries(cfg);
           if (!entries.length) {
-            await sendMessageAsync(api, "📋 لا توجد مجموعات محفوظة.", currentTid, event.messageID).catch(() => {});
+            await sendWithTyping3s(api, "📋 لا توجد مجموعات محفوظة.", currentTid, event.messageID, isPrivate).catch(() => {});
             return;
           }
           const lines = ["📋 AddLock"];
@@ -1616,20 +1610,16 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
             normalizeGroup(gData);
             lines.push(`${gData.enabled ? "✅" : "⏹"} ${id} | حسابات القائمة: ${gData.accounts.length}/${MAX_ADDLOCK_ACCOUNTS}`);
           }
-          await sendMessageAsync(api, lines.join("\n"), currentTid, event.messageID).catch(() => {});
+          await sendWithTyping3s(api, lines.join("\n"), currentTid, event.messageID, isPrivate).catch(() => {});
           return;
         }
 
         if (sub === "clear" || sub === "مسح") {
           delete cfg[currentTid];
           const state = runtimeFor(currentTid);
-          if (state.timer) {
-            clearTimeout(state.timer);
-            state.timer = null;
-          }
           state.queue = 0;
           saveAddLockConfig(cfg);
-          await sendMessageAsync(api, "✅ تم مسح AddLock لهذه المجموعة.", currentTid, event.messageID).catch(() => {});
+          await sendWithTyping3s(api, "✅ تم مسح AddLock لهذه المجموعة.", currentTid, event.messageID, isPrivate).catch(() => {});
           return;
         }
 
@@ -1638,24 +1628,25 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
 
         if (parsed.activateOnly) {
           if (!cfg[targetTid]) {
-            await sendMessageAsync(api, "❌ هذه المجموعة غير مجهزة بعد.", currentTid, event.messageID).catch(() => {});
+            await sendWithTyping3s(api, "❌ هذه المجموعة غير مجهزة بعد.", currentTid, event.messageID, isPrivate).catch(() => {});
             return;
           }
           normalizeGroup(cfg[targetTid]);
           cfg[targetTid].enabled = true;
           saveAddLockConfig(cfg);
-          await sendMessageAsync(
+          await sendWithTyping3s(
             api,
-            `✅ تم تفعيل AddLock للمجموعة ${targetTid} — التعويض عند المغادرة فقط.`,
+            `✅ تم تفعيل AddLock للمجموعة ${targetTid}.`,
             currentTid,
-            event.messageID
+            event.messageID,
+            isPrivate
           ).catch(() => {});
           return;
         }
 
         const values = parsed.values;
         if (!values.length) {
-          await sendMessageAsync(api, "❌ أرسل UID أو رابط حساب.", currentTid, event.messageID).catch(() => {});
+          await sendWithTyping3s(api, "❌ أرسل UID أو رابط حساب.", currentTid, event.messageID, isPrivate).catch(() => {});
           return;
         }
 
@@ -1669,78 +1660,71 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
 
         const clean = uniqueIDs(resolved, MAX_ADDLOCK_ACCOUNTS);
         if (!clean.length) {
-          await sendMessageAsync(
+          await sendWithTyping3s(
             api,
             "❌ لم يتم العثور على UID صالح.\nمثال:\n/addlock https://www.facebook.com/profile.php?id=61590418749973",
             currentTid,
-            event.messageID
+            event.messageID,
+            isPrivate
           ).catch(() => {});
           return;
         }
 
         if (!cfg[targetTid]) {
-          cfg[targetTid] = {
-            enabled: true,
-            accounts: [],
-            links: [],
-            pending: 0,
-            lastEventAt: 0,
-            lastSuccessAt: 0,
-            retryAt: 0
-          };
+          cfg[targetTid] = { enabled: true, accounts: [], links: [], pending: 0, lastEventAt: 0, lastSuccessAt: 0 };
         }
         normalizeGroup(cfg[targetTid]);
-
         cfg[targetTid].accounts = uniqueIDs([...cfg[targetTid].accounts, ...clean], MAX_ADDLOCK_ACCOUNTS);
         cfg[targetTid].links = cfg[targetTid].accounts.slice();
         cfg[targetTid].enabled = true;
         saveAddLockConfig(cfg);
 
+        // محاولة إضافة فورية لمرة واحدة عند إدخال الحسابات (بدون تكرار دوري)
+        queueLeaveEvent(targetTid);
+        await runAddLockWorker(targetTid);
+
         let reply =
-          "✅ تم تجهيز وتفعيل AddLock مباشرة\n" +
+          "✅ تم حفظ وتجهيز AddLock\n" +
           `📌 المجموعة: ${targetTid}\n` +
           `👤 الحسابات المحفوظة: ${cfg[targetTid].accounts.length}/${MAX_ADDLOCK_ACCOUNTS}`;
+        if (failed.length) reply += `\n⚠️ تعذر حل ${failed.length} رابط.`;
 
-        if (failed.length) {
-          reply += `\n⚠️ تعذر حل ${failed.length} رابط، ولم يتم حذف الحسابات القديمة.`;
-        }
-
-        await sendMessageAsync(api, reply, currentTid, event.messageID).catch(() => {});
+        await sendWithTyping3s(api, reply, currentTid, event.messageID, isPrivate).catch(() => {});
         return;
       }
 
       if (cmd === "devil") {
-        if (!isDeveloper && !isOwner && !isAdmin) { await sendMessageAsync(api, "⛔ للإدارة والمطور فقط.", event.threadID, event.messageID).catch(() => {}); return; }
+        if (!isDeveloper && !isOwner && !isAdmin) { await sendWithTyping3s(api, "⛔ للإدارة والمطور فقط.", event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
         const tid = String(event.threadID || "").trim(), raw = String(args.rawText || args.slice(1).join(" ") || "").trim();
-        if (!raw || /^(off|ايقاف|إيقاف|stop)$/i.test(raw)) { clearDevilSession(tid); await sendMessageAsync(api, "🛑 تم إيقاف devil.", tid, event.messageID).catch(() => {}); return; }
+        if (!raw || /^(off|ايقاف|إيقاف|stop)$/i.test(raw)) { clearDevilSession(tid); await sendWithTyping3s(api, "🛑 تم إيقاف devil.", tid, event.messageID, isPrivate).catch(() => {}); return; }
         const m = raw.match(/^(.*?)\s+(\d+)(?:s|ث)?\s+(\d+)(?:s|ث)?$/i);
         const txt = String(m?.[1] || "").trim(), minS = parseInt(m?.[2] || "", 10), maxS = parseInt(m?.[3] || "", 10);
-        if (!m || !txt || minS <= 0 || maxS < minS) { await sendMessageAsync(api, "❌ مثال: devil مرحبا 20 30", tid, event.messageID).catch(() => {}); return; }
+        if (!m || !txt || minS <= 0 || maxS < minS) { await sendWithTyping3s(api, "❌ مثال: devil مرحبا 20 30", tid, event.messageID, isPrivate).catch(() => {}); return; }
         startDevilLoop(tid, txt, minS, maxS);
-        await sendMessageAsync(api, `😈 تم تشغيل devil (${txt}) بين ${minS}s و ${maxS}s.`, tid, event.messageID).catch(() => {});
+        await sendWithTyping3s(api, `😈 تم تشغيل devil (${txt}) بين ${minS}s و ${maxS}s.`, tid, event.messageID, isPrivate).catch(() => {});
         return;
       }
 
       if (cmd === "طلبات") {
-        if (!isDeveloper && !isOwner && !isAdmin) { await sendMessageAsync(api, "⛔ للإدارة والمطور فقط.", event.threadID, event.messageID).catch(() => {}); return; }
+        if (!isDeveloper && !isOwner && !isAdmin) { await sendWithTyping3s(api, "⛔ للإدارة والمطور فقط.", event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
         const key = `${senderID}:${evTid}`, sArgs = args.slice(1), act = String(sArgs[0] || "").toLowerCase();
         if (!act || ["قائمة", "list"].includes(act)) {
           const reqs = (await fcaBridge.getFriendRequestsCompat()).map(r => ({ userID: String(r?.userID || r?.id || "").trim(), name: String(r?.name || r?.userID || "مستخدم").trim() })).filter(x => /^[0-9]{5,25}$/.test(x.userID));
           friendRequestStates.set(key, { list: reqs });
-          if (!reqs.length) { await sendMessageAsync(api, "📭 لا توجد طلبات صداقة.", event.threadID, event.messageID).catch(() => {}); return; }
-          await sendMessageAsync(api, [`👥 طلبات الصداقة (${reqs.length}):`, ...reqs.map((x, i) => `${i + 1}. ${x.name} (${x.userID})`), "", "• قبول: طلبات صداقة قبول [الرقم]", "• حذف: طلبات صداقة حذف [الرقم]"].join("\n"), event.threadID, event.messageID).catch(() => {});
+          if (!reqs.length) { await sendWithTyping3s(api, "📭 لا توجد طلبات صداقة.", event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
+          await sendWithTyping3s(api, [`👥 طلبات الصداقة (${reqs.length}):`, ...reqs.map((x, i) => `${i + 1}. ${x.name} (${x.userID})`), "", "• قبول: طلبات صداقة قبول [الرقم]", "• حذف: طلبات صداقة حذف [الرقم]"].join("\n"), event.threadID, event.messageID, isPrivate).catch(() => {});
           return;
         }
         const st = friendRequestStates.get(key), num = parseInt(String(sArgs[1] || ""), 10);
-        if (!st?.list?.length || !Number.isInteger(num) || num < 1 || num > st.list.length) { await sendMessageAsync(api, "❌ اعرض القائمة واختر رقماً صحيحاً.", event.threadID, event.messageID).catch(() => {}); return; }
+        if (!st?.list?.length || !Number.isInteger(num) || num < 1 || num > st.list.length) { await sendWithTyping3s(api, "❌ اعرض القائمة واختر رقماً صحيحاً.", event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
         const target = st.list[num - 1];
-        if (["قبول", "accept"].includes(act)) { await fcaBridge.acceptFriendRequestCompat(target.userID); st.list.splice(num - 1, 1); await sendMessageAsync(api, `✅ تم قبول: ${target.name}`, event.threadID, event.messageID).catch(() => {}); }
-        else if (["حذف", "رفض", "delete", "reject"].includes(act)) { await fcaBridge.deleteFriendRequestCompat(target.userID); st.list.splice(num - 1, 1); await sendMessageAsync(api, `🗑️ تم حذف: ${target.name}`, event.threadID, event.messageID).catch(() => {}); }
+        if (["قبول", "accept"].includes(act)) { await fcaBridge.acceptFriendRequestCompat(target.userID); st.list.splice(num - 1, 1); await sendWithTyping3s(api, `✅ تم قبول: ${target.name}`, event.threadID, event.messageID, isPrivate).catch(() => {}); }
+        else if (["حذف", "رفض", "delete", "reject"].includes(act)) { await fcaBridge.deleteFriendRequestCompat(target.userID); st.list.splice(num - 1, 1); await sendWithTyping3s(api, `🗑️ تم حذف: ${target.name}`, event.threadID, event.messageID, isPrivate).catch(() => {}); }
         return;
       }
 
       if (cmd === "groups") {
-        if (!isDeveloper && !isOwner && !isAdmin) { await sendMessageAsync(api, "⛔ للإدارة والمطور فقط.", event.threadID, event.messageID).catch(() => {}); return; }
+        if (!isDeveloper && !isOwner && !isAdmin) { await sendWithTyping3s(api, "⛔ للإدارة والمطور فقط.", event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
         const key = `${senderID}:${evTid}`, sub = String(args.rawText || args.slice(1).join(" ") || "").trim();
         if (!sub || /^(قائمة|list)$/i.test(sub)) {
           let inbox = [], pending = [];
@@ -1754,51 +1738,52 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
           if (!anyP) lines.push("لا توجد طلبات مراسلة.");
           lines.push("", "اختر رقماً: groups [رقم]", "• groups ارسال [النص]", "• groups اسم [الاسم]", "• groups فك", "• groups كنية [ID] [الكنية]", "• groups قبول [نص اختياري]");
           groupControlStates.set(key, { entries, selected: null });
-          await sendMessageAsync(api, lines.join("\n"), event.threadID, event.messageID).catch(() => {});
+          await sendWithTyping3s(api, lines.join("\n"), event.threadID, event.messageID, isPrivate).catch(() => {});
           return;
         }
         const parts = sub.split(/\s+/), fw = String(parts[0] || "").toLowerCase(), st = groupControlStates.get(key);
         if (/^\d+$/.test(fw) || ["اختيار", "select"].includes(fw)) {
           const num = parseInt(/^\d+$/.test(fw) ? fw : parts[1], 10);
-          if (!st?.entries?.length || !Number.isInteger(num) || num < 1 || num > st.entries.length) { await sendMessageAsync(api, "❌ اختر رقماً صحيحاً من القائمة.", event.threadID, event.messageID).catch(() => {}); return; }
+          if (!st?.entries?.length || !Number.isInteger(num) || num < 1 || num > st.entries.length) { await sendWithTyping3s(api, "❌ اختر رقماً صحيحاً من القائمة.", event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
           const picked = st.entries[num - 1]; st.selected = picked;
-          await sendMessageAsync(api, `✅ تم تحديد: ${picked.name}\n🆔 ${picked.threadID}\n• groups ارسال [الرسالة]\n• groups اسم [الاسم]\n• groups فك\n• groups كنية [ID] [الكنية]\n• groups قبول [نص اختياري]`, event.threadID, event.messageID).catch(() => {});
+          await sendWithTyping3s(api, `✅ تم تحديد: ${picked.name}\n🆔 ${picked.threadID}\n• groups ارسال [الرسالة]\n• groups اسم [الاسم]\n• groups فك\n• groups كنية [ID] [الكنية]\n• groups قبول [نص اختياري]`, event.threadID, event.messageID, isPrivate).catch(() => {});
           return;
         }
-        if (!st?.selected) { await sendMessageAsync(api, "⚠️ اختر قروباً أو طلباً أولاً: groups [رقم]", event.threadID, event.messageID).catch(() => {}); return; }
+        if (!st?.selected) { await sendWithTyping3s(api, "⚠️ اختر قروباً أو طلباً أولاً: groups [رقم]", event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
         const sel = st.selected, rest = sub.slice(parts[0].length).trim();
         if (["ارسال", "إرسال", "send"].includes(fw)) {
-          if (!rest) { await sendMessageAsync(api, "❌ اكتب الرسالة.", event.threadID, event.messageID).catch(() => {}); return; }
-          await sendMessageAsync(api, rest, sel.threadID); await sendMessageAsync(api, `✅ تم الإرسال إلى (${sel.name}).`, event.threadID, event.messageID).catch(() => {});
+          if (!rest) { await sendWithTyping3s(api, "❌ اكتب الرسالة.", event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
+          await sendWithTyping3s(api, rest, sel.threadID, undefined, isPrivate);
+          await sendWithTyping3s(api, `✅ تم الإرسال إلى (${sel.name}).`, event.threadID, event.messageID, isPrivate).catch(() => {});
         } else if (["اسم", "الاسم", "name"].includes(fw)) {
-          if (!rest) { await sendMessageAsync(api, "❌ اكتب الاسم الجديد.", event.threadID, event.messageID).catch(() => {}); return; }
+          if (!rest) { await sendWithTyping3s(api, "❌ اكتب الاسم الجديد.", event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
           await setGroupNameCompat(rest, sel.threadID);
           const d = loadData(); d.savedGroupNames = { ...(d.savedGroupNames || {}), [sel.threadID]: rest }; saveData(d); sel.name = rest;
-          await sendMessageAsync(api, `✅ تم تغيير الاسم إلى: ${rest}`, event.threadID, event.messageID).catch(() => {});
+          await sendWithTyping3s(api, `✅ تم تغيير الاسم إلى: ${rest}`, event.threadID, event.messageID, isPrivate).catch(() => {});
         } else if (["فك", "الغاء", "إلغاء", "unname"].includes(fw)) {
           const d = loadData(); if (d.savedGroupNames) { delete d.savedGroupNames[sel.threadID]; saveData(d); }
           nameLastAttempt.delete(String(sel.threadID));
-          await sendMessageAsync(api, `🔓 تم إيقاف حماية اسم (${sel.name}).`, event.threadID, event.messageID).catch(() => {});
+          await sendWithTyping3s(api, `🔓 تم إيقاف حماية اسم (${sel.name}).`, event.threadID, event.messageID, isPrivate).catch(() => {});
         } else if (["كنية", "nick"].includes(fw)) {
           const np = rest.split(/\s+/), uid = String(np[0] || "").trim(), nk = np.slice(1).join(" ").trim();
-          if (!/^[0-9]{5,25}$/.test(uid) || !nk) { await sendMessageAsync(api, "❌ الصيغة: groups كنية [ID] [الكنية]", event.threadID, event.messageID).catch(() => {}); return; }
+          if (!/^[0-9]{5,25}$/.test(uid) || !nk) { await sendWithTyping3s(api, "❌ الصيغة: groups كنية [ID] [الكنية]", event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
           await setNicknameCompat(nk, sel.threadID, uid);
-          await sendMessageAsync(api, `✅ تم تغيير كنية (${uid}) إلى (${nk}).`, event.threadID, event.messageID).catch(() => {});
+          await sendWithTyping3s(api, `✅ تم تغيير كنية (${uid}) إلى (${nk}).`, event.threadID, event.messageID, isPrivate).catch(() => {});
         } else if (["قبول", "accept"].includes(fw)) {
           const greet = rest || "هلن 🪽";
-          await sendMessageAsync(api, greet, sel.threadID);
-          await sendMessageAsync(api, `✅ تم القبول وإرسال: ${greet}`, event.threadID, event.messageID).catch(() => {});
+          await sendWithTyping3s(api, greet, sel.threadID, undefined, isPrivate);
+          await sendWithTyping3s(api, `✅ تم القبول وإرسال: ${greet}`, event.threadID, event.messageID, isPrivate).catch(() => {});
         } else {
-          await sendMessageAsync(api, "❌ استخدم: ارسال / اسم / فك / كنية / قبول", event.threadID, event.messageID).catch(() => {});
+          await sendWithTyping3s(api, "❌ استخدم: ارسال / اسم / فك / كنية / قبول", event.threadID, event.messageID, isPrivate).catch(() => {});
         }
         return;
       }
 
       if (cmd === "penterest") {
         const q = String(args.rawText || args.slice(1).join(" ") || "").trim();
-        if (!q) { await sendMessageAsync(api, `🖼️ مثال:\n${PREFIX}penterest anime wallpaper`, event.threadID, event.messageID).catch(() => {}); return; }
+        if (!q) { await sendWithTyping3s(api, `🖼️ مثال:\n${PREFIX}penterest anime wallpaper`, event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
         const imgs = await fetchPinterestImages(q, 5);
-        if (!imgs.length) { await sendMessageAsync(api, `❌ لا توجد نتائج لـ: ${q}`, event.threadID, event.messageID).catch(() => {}); return; }
+        if (!imgs.length) { await sendWithTyping3s(api, `❌ لا توجد نتائج لـ: ${q}`, event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
         const tmp = [], atts = [];
         try {
           for (let i = 0; i < imgs.length; i++) {
@@ -1811,6 +1796,8 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
               fs.writeFileSync(fp, buf); tmp.push(fp); atts.push(fs.createReadStream(fp));
             } catch {}
           }
+          await triggerTypingCompat(api, event.threadID);
+          await new Promise((r) => setTimeout(r, 3000));
           if (atts.length) await sendMessageAsync(api, { body: `🖼️ نتائج Pinterest (${atts.length}) لـ: ${q}`, attachment: atts }, event.threadID, event.messageID);
           else await sendMessageAsync(api, `🖼️ صور Pinterest لـ (${q}):\n${imgs.join("\n")}`, event.threadID, event.messageID);
         } finally {
@@ -1830,7 +1817,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: false, updatePresence: 
     if (!canExecuteCommand({ cmd, isDeveloper, isOwner, isAdmin, publicMode: data.publicMode === true })) { stats.recordUnauthorized(cmd); return; }
 
     await triggerTypingCompat(api, event.threadID);
-    await humanDelay(1400, 2900);
+    await new Promise((r) => setTimeout(r, 3000));
 
     try {
       if (hasCC) {
