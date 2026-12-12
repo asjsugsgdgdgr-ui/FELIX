@@ -336,38 +336,6 @@ function formatRamUsage() {
   return `${(process.memoryUsage().rss / 1048576).toFixed(1)} MB / ${(os.totalmem() / 1048576).toFixed(0)} MB`;
 }
 
-function escapeXml(str) {
-  return String(str || "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&apos;");
-}
-
-async function createAngelScreenshotFile(api, threadID, label = "1") {
-  const tid = String(threadID || "").trim();
-  let title = "Facebook Messenger";
-  try {
-    const info = await getThreadInfoSafe(api, [tid]);
-    const t = info?.[tid] || {};
-    title = String(t.threadName || t.name || title);
-  } catch {}
-  const fp = path.join(os.tmpdir(), `felix-angel-shot-${tid}-${Date.now()}.png`);
-  const svg = `<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" width="880" height="480" viewBox="0 0 880 480">
-  <rect width="880" height="480" rx="20" fill="#0f172a"/>
-  <rect x="24" y="24" width="832" height="68" rx="12" fill="#1877f2"/>
-  <text x="44" y="67" fill="#ffffff" font-family="sans-serif" font-size="26" font-weight="bold">Messenger Snapshot • ${escapeXml(title)}</text>
-  <rect x="24" y="112" width="832" height="344" rx="14" fill="#1e293b"/>
-  <text x="48" y="162" fill="#38bdf8" font-family="sans-serif" font-size="22" font-weight="bold">Angel Variant #${escapeXml(label)}</text>
-  <text x="48" y="206" fill="#e2e8f0" font-family="sans-serif" font-size="19">Thread ID: ${escapeXml(tid)}</text>
-  <text x="48" y="246" fill="#94a3b8" font-family="sans-serif" font-size="18">Captured at: ${escapeXml(new Date().toISOString())}</text>
-</svg>`;
-  fs.writeFileSync(fp, svg, "utf8");
-  return fp;
-}
-
 async function fetchPinterestImages(query, limit = 5) {
   const q = String(query || "").trim();
   if (!q) return [];
@@ -606,7 +574,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
   const BOT_ID = api.getCurrentUserID();
   currentBotId = BOT_ID;
   const fcaBridge = createFlexibleFcaBridge(api);
-  const botOwnMessageIds = new Set(), friendRequestStates = new Map(), devilSessions = new Map();
+  const botOwnMessageIds = new Set(), friendRequestStates = new Map(), devilSessions = new Map(), addLockGroupMenus = new Map();
   const recentCommandTriggers = new Map();
 
   const origSend = api.sendMessage.bind(api);
@@ -666,7 +634,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
     tick();
   }
 
-  // ===== نظام AddLock (يعمل عند المغادرة/الطرد أو الطلب المباشر دون إرسال إشارات متكررة) =====
+  // ===== نظام AddLock (حفظ ومسح عبر كل القروبات + اختيار قروب عبر addlock groups [رقم] دون إرسال فيه) =====
   const ADD_TIMEOUT = 10000;
   const INFO_TIMEOUT = 8000;
   const MAX_ADDLOCK_ACCOUNTS = 5;
@@ -776,6 +744,33 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
     }
     if (changed) saveAddLockConfig(cfg);
     return cfg;
+  }
+
+  async function listAllBotGroups(currentTid = "") {
+    const map = new Map();
+    const d = loadData();
+    for (const g of Array.isArray(d?.botGroups) ? d.botGroups : []) {
+      const id = String(g?.id || "").trim();
+      if (/^\d{6,30}$/.test(id)) {
+        map.set(id, { id, name: String(g?.name || id).trim() });
+      }
+    }
+    try {
+      const threads = await getThreadListSafe(api, 60, null, ["INBOX"]);
+      if (Array.isArray(threads)) {
+        for (const t of threads) {
+          if (t?.isGroup && t?.threadID) {
+            const id = String(t.threadID).trim();
+            map.set(id, { id, name: String(t.threadName || t.name || map.get(id)?.name || id).trim() });
+          }
+        }
+      }
+    } catch {}
+    const cur = String(currentTid || "").trim();
+    if (/^\d{6,30}$/.test(cur) && !map.has(cur)) {
+      map.set(cur, { id: cur, name: cur });
+    }
+    return [...map.values()];
   }
 
   function extractUID(raw) {
@@ -1308,7 +1303,6 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
       try { body = decryptText(body).trim(); } catch {}
     }
 
-    // منع التكرار الفوري إذا رد البوت على رسالة أمر أرسلها حساب البوت نفسه
     if (isSelfAccount && event.messageID) {
       const trigKey = `${evTid}:${String(event.messageID)}`;
       if (recentCommandTriggers.has(trigKey)) return;
@@ -1532,7 +1526,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
       if (cmd === "orders") {
         const cats = [
           { name: "ترفيه وأدوات", cmds: [["penterest", "بحث صور بنترست حتى 5 صور."], ["يافليكس", "رد فوري للأدمن والمطور (نعم ياربي)."], ["ping / كلمة / كذا / كرر / python", "أوامر سريعة مع كتابة وتأخير 3 ثواني."]] },
-          { name: "إدارة القروبات والطلبات", cmds: [["groups", "قائمة القروبات والطلبات (ارسال / اسم / فك / كنية / قبول)."], ["nickbot", "تغيير وحماية كنية البوت."], ["addlock", "تعويض عند مغادرة/طرد عضو دون إرسال إشارات متكررة."], ["devil", "إرسال متقطع بمدى ثواني ثم 16 دقيقة وهروب."], ["طلبات صداقة", "عرض وقبول أو حذف طلبات الصداقة."]] },
+          { name: "إدارة القروبات والطلبات", cmds: [["groups", "قائمة القروبات والطلبات (ارسال / اسم / فك / كنية / قبول)."], ["nickbot", "تغيير وحماية كنية البوت."], ["addlock", "حفظ/مسح في كل القروبات + addlock groups [رقم] للتشغيل بصمت."], ["devil", "إرسال متقطع بمدى ثواني ثم 16 دقيقة وهروب."], ["طلبات صداقة", "عرض وقبول أو حذف طلبات الصداقة."]] },
           { name: "الصلاحيات والجلسة والخاص", cmds: [["addadminbot", "إضافة أدمن للبوت."], ["adminbot", "عرض وحذف أدمن البوت."], ["appstate", "تشغيل/إيقاف تجديد الكوكيز كل 5 ساعات."], ["cockis", "فحص حالة الكوكيز."], ["خاص تشفير / خاص فك / خاص مشفر", "قفل وتشفير رسائل الخاص."]] },
           { name: "النظام", cmds: [["مدة", "حالة التشغيل والذاكرة والمعرّفات."]] }
         ];
@@ -1557,25 +1551,91 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
         const cmdArgs = args.slice(1);
         const currentTid = String(event.threadID || "");
         const sub = String(cmdArgs[0] || "").toLowerCase();
+        const menuKey = `${senderID}:${currentTid}`;
 
-        if (sub === "on" || sub === "تفعيل") {
-          if (!cfg[currentTid]) {
-            await sendWithTyping3s(api, "❌ لا توجد إعدادات لهذه المجموعة.", currentTid, event.messageID, isPrivate).catch(() => {});
+        if (sub === "groups" || sub === "قروبات" || sub === "غروبات") {
+          const selRaw = String(cmdArgs[1] || "").trim();
+          const allGroups = await listAllBotGroups(currentTid);
+
+          if (/^\d+$/.test(selRaw)) {
+            const idx = parseInt(selRaw, 10) - 1;
+            const cachedMenu = addLockGroupMenus.get(menuKey);
+            const pool = Array.isArray(cachedMenu) && cachedMenu.length ? cachedMenu : allGroups;
+            const picked = pool[idx];
+            if (!picked) {
+              await sendWithTyping3s(api, "❌ رقم القروب غير صحيح. اكتب addlock groups أولاً.", currentTid, event.messageID, isPrivate).catch(() => {});
+              return;
+            }
+
+            const existingAccounts = uniqueIDs(
+              Object.values(cfg).flatMap((g) => (Array.isArray(g?.accounts) ? g.accounts : [])),
+              MAX_ADDLOCK_ACCOUNTS
+            );
+
+            if (!cfg[picked.id]) {
+              cfg[picked.id] = { enabled: true, accounts: existingAccounts.slice(), links: existingAccounts.slice(), pending: 0, lastEventAt: 0, lastSuccessAt: 0 };
+            } else {
+              normalizeGroup(cfg[picked.id]);
+              cfg[picked.id].accounts = uniqueIDs([...cfg[picked.id].accounts, ...existingAccounts], MAX_ADDLOCK_ACCOUNTS);
+              cfg[picked.id].links = cfg[picked.id].accounts.slice();
+              cfg[picked.id].enabled = true;
+            }
+            saveAddLockConfig(cfg);
+
+            if (cfg[picked.id].accounts.length) {
+              queueLeaveEvent(picked.id);
+              runAddLockWorker(picked.id).catch((error) => {
+                console.log("ADDLOCK", `Worker في ${picked.id}: ${addLockErrorText(error)}`);
+              });
+            }
+
+            await sendWithTyping3s(
+              api,
+              `✅ تم تشغيل AddLock على القروب (${picked.name}) دون إرسال أي رسالة هناك.\n👤 الحسابات الجاهزة: ${cfg[picked.id].accounts.length}/${MAX_ADDLOCK_ACCOUNTS}`,
+              currentTid,
+              event.messageID,
+              isPrivate
+            ).catch(() => {});
             return;
           }
-          normalizeGroup(cfg[currentTid]);
-          cfg[currentTid].enabled = true;
+
+          if (!allGroups.length) {
+            await sendWithTyping3s(api, "📭 لا توجد قروبات متاحة في حساب البوت حالياً.", currentTid, event.messageID, isPrivate).catch(() => {});
+            return;
+          }
+          addLockGroupMenus.set(menuKey, allGroups);
+          const listLines = [
+            "📋 قروبات حساب البوت:",
+            ...allGroups.map((g, i) => `${i + 1}. ${g.name} (${cfg[g.id]?.enabled ? "✅ مفعّل" : "⏹"})`),
+            "",
+            "للتشغيل على قروب بصمت: addlock groups [الرقم]"
+          ];
+          await sendWithTyping3s(api, listLines.join("\n"), currentTid, event.messageID, isPrivate).catch(() => {});
+          return;
+        }
+
+        if (sub === "on" || sub === "تفعيل") {
+          const allGroups = await listAllBotGroups(currentTid);
+          const targetIds = [...new Set([...allGroups.map((g) => g.id), ...Object.keys(cfg), currentTid].filter(Boolean))];
+          for (const id of targetIds) {
+            if (!cfg[id]) {
+              cfg[id] = { enabled: true, accounts: [], links: [], pending: 0, lastEventAt: 0, lastSuccessAt: 0 };
+            } else {
+              normalizeGroup(cfg[id]);
+              cfg[id].enabled = true;
+            }
+          }
           saveAddLockConfig(cfg);
-          await sendWithTyping3s(api, "✅ تم تفعيل AddLock — سيعمل عند مغادرة/طرد عضو أو الطلب المباشر فقط.", currentTid, event.messageID, isPrivate).catch(() => {});
+          await sendWithTyping3s(api, `✅ تم تفعيل AddLock في جميع القروبات (${targetIds.length}).`, currentTid, event.messageID, isPrivate).catch(() => {});
           return;
         }
 
         if (sub === "off" || sub === "إيقاف" || sub === "ايقاف") {
-          if (cfg[currentTid]) {
-            cfg[currentTid].enabled = false;
-            saveAddLockConfig(cfg);
+          for (const id of Object.keys(cfg)) {
+            if (cfg[id]) cfg[id].enabled = false;
           }
-          await sendWithTyping3s(api, "🔓 تم إيقاف AddLock", currentTid, event.messageID, isPrivate).catch(() => {});
+          saveAddLockConfig(cfg);
+          await sendWithTyping3s(api, "🔓 تم إيقاف AddLock في جميع القروبات.", currentTid, event.messageID, isPrivate).catch(() => {});
           return;
         }
 
@@ -1615,38 +1675,20 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
         }
 
         if (sub === "clear" || sub === "مسح") {
-          delete cfg[currentTid];
-          const state = runtimeFor(currentTid);
-          state.queue = 0;
+          for (const id of Object.keys(cfg)) {
+            delete cfg[id];
+            const state = runtimeFor(id);
+            state.queue = 0;
+          }
           saveAddLockConfig(cfg);
-          await sendWithTyping3s(api, "✅ تم مسح AddLock لهذه المجموعة.", currentTid, event.messageID, isPrivate).catch(() => {});
+          await sendWithTyping3s(api, "✅ تم مسح وإيقاف AddLock في جميع القروبات.", currentTid, event.messageID, isPrivate).catch(() => {});
           return;
         }
 
         const parsed = parseAddLockCommand(cmdArgs, currentTid);
-        const targetTid = String(parsed.targetTid);
-
-        if (parsed.activateOnly) {
-          if (!cfg[targetTid]) {
-            await sendWithTyping3s(api, "❌ هذه المجموعة غير مجهزة بعد.", currentTid, event.messageID, isPrivate).catch(() => {});
-            return;
-          }
-          normalizeGroup(cfg[targetTid]);
-          cfg[targetTid].enabled = true;
-          saveAddLockConfig(cfg);
-          await sendWithTyping3s(
-            api,
-            `✅ تم تفعيل AddLock للمجموعة ${targetTid}.`,
-            currentTid,
-            event.messageID,
-            isPrivate
-          ).catch(() => {});
-          return;
-        }
-
         const values = parsed.values;
         if (!values.length) {
-          await sendWithTyping3s(api, "❌ أرسل UID أو رابط حساب.", currentTid, event.messageID, isPrivate).catch(() => {});
+          await sendWithTyping3s(api, "❌ أرسل UID أو رابط حساب.\nأو اكتب: addlock groups", currentTid, event.messageID, isPrivate).catch(() => {});
           return;
         }
 
@@ -1670,23 +1712,28 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
           return;
         }
 
-        if (!cfg[targetTid]) {
-          cfg[targetTid] = { enabled: true, accounts: [], links: [], pending: 0, lastEventAt: 0, lastSuccessAt: 0 };
+        const allGroups = await listAllBotGroups(currentTid);
+        const targetGroups = [...new Set([...allGroups.map((g) => g.id), ...Object.keys(cfg), currentTid].filter(Boolean))];
+        for (const gid of targetGroups) {
+          if (!cfg[gid]) {
+            cfg[gid] = { enabled: true, accounts: [], links: [], pending: 0, lastEventAt: 0, lastSuccessAt: 0 };
+          }
+          normalizeGroup(cfg[gid]);
+          cfg[gid].accounts = uniqueIDs([...cfg[gid].accounts, ...clean], MAX_ADDLOCK_ACCOUNTS);
+          cfg[gid].links = cfg[gid].accounts.slice();
+          cfg[gid].enabled = true;
         }
-        normalizeGroup(cfg[targetTid]);
-        cfg[targetTid].accounts = uniqueIDs([...cfg[targetTid].accounts, ...clean], MAX_ADDLOCK_ACCOUNTS);
-        cfg[targetTid].links = cfg[targetTid].accounts.slice();
-        cfg[targetTid].enabled = true;
         saveAddLockConfig(cfg);
 
-        // محاولة إضافة فورية لمرة واحدة عند إدخال الحسابات (بدون تكرار دوري)
-        queueLeaveEvent(targetTid);
-        await runAddLockWorker(targetTid);
+        if (currentTid) {
+          queueLeaveEvent(currentTid);
+          await runAddLockWorker(currentTid);
+        }
 
         let reply =
-          "✅ تم حفظ وتجهيز AddLock\n" +
-          `📌 المجموعة: ${targetTid}\n` +
-          `👤 الحسابات المحفوظة: ${cfg[targetTid].accounts.length}/${MAX_ADDLOCK_ACCOUNTS}`;
+          "✅ تم حفظ وتجهيز AddLock في جميع القروبات\n" +
+          `🌐 عدد القروبات المشمولة: ${targetGroups.length}\n` +
+          `👤 الحسابات المحفوظة: ${cfg[currentTid]?.accounts.length || clean.length}/${MAX_ADDLOCK_ACCOUNTS}`;
         if (failed.length) reply += `\n⚠️ تعذر حل ${failed.length} رابط.`;
 
         await sendWithTyping3s(api, reply, currentTid, event.messageID, isPrivate).catch(() => {});
