@@ -57,21 +57,9 @@ const command = async (api, event, args, startTime, loadData, saveData) => {
   data.savedGroupNames[threadID] = newName;
   saveData(data);
 
-  try {
-    await api.gcname(newName, threadID);
-    return sendAndDelete(api,
-      "✅ Group name updated successfully!\n" +
-      "🏷️ Name: " + newName + "\n" +
-      "💾 Saved with protection enabled 🛡️",
-      threadID
-    );
-  } catch (e) {
-    return sendAndDelete(api,
-      "💾 Saved group name: " + newName +
-      "\n⚠️ Could not change it now; it will be retried later.",
-      threadID
-    );
-  }
+  // التغيير الأول بصمت: لا تظهر أي رسالة خطأ إن فشل، والحماية تعيد المحاولة.
+  try { await api.gcname(newName, threadID); } catch (e) {}
+  try { await api.setMessageReactionMqtt?.("✅", String(event.messageID), threadID); } catch (e) {}
 };
 
 

@@ -52,16 +52,6 @@ module.exports = (api, event, config, loadData, saveData, automicTimers, BOT_ID)
     const targetID = String(event.logMessageData?.participant_id || "");
     const now = Date.now();
 
-    if (targetID === botID && changerID !== botID) {
-      const key = `bot_${threadID}`;
-      if (now - (nickCooldowns[key] || 0) > 8000) {
-        nickCooldowns[key] = now;
-        setTimeout(() => setNickname(api, config.BOT_NICK, threadID, botID)
-          .catch(error => console.log("تعذر استعادة كنية البوت:", error.message)), 1500);
-      }
-      return;
-    }
-
     if (targetID === devID && !groupNickname && changerID !== botID && changerID !== devID) {
       const key = `dev_${threadID}`;
       if (now - (nickCooldowns[key] || 0) > 8000) {
@@ -101,14 +91,16 @@ module.exports = (api, event, config, loadData, saveData, automicTimers, BOT_ID)
         const now = Date.now();
         const lastAttempt = savedNameEventCooldowns[threadID] || 0;
 
-        if (now - lastAttempt >= 4000) {
+        if (now - lastAttempt >= 1000) {
           savedNameEventCooldowns[threadID] = now;
 
-          Promise.resolve()
-            .then(() => api.gcname(wantedName, threadID))
-            .catch(error => {
-              console.log("تعذر استعادة اسم المجموعة المحفوظ فورًا:", error.message || error);
-            });
+          // يعيد الاسم بعد ثانية ونصف ويبقى يحاول بصمت دون أي رسالة خطأ.
+          const restore = (attempt) => setTimeout(() => {
+            Promise.resolve()
+              .then(() => api.gcname(wantedName, threadID))
+              .catch(() => { if (attempt < 3) restore(attempt + 1); });
+          }, attempt === 0 ? 1500 : 4000);
+          restore(0);
         }
       }
 

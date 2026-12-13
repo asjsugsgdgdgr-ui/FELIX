@@ -234,6 +234,7 @@ async function sendAngelWithTyping3s(api, text, tid, isActiveFn) {
   return true;
 }
 
+const DEFAULT_ANGEL_DELAYS = [{ ms: 60000 }];
 function readAngelState() {
   try {
     if (fs.existsSync(ANGEL_STATE_FILE)) {
@@ -371,7 +372,7 @@ function startGroupAngelRuntime(api, timers, botID, threadID) {
 
   const stateFile = readAngelState();
   const grp = stateFile.groups[tid] || {};
-  const delays = Array.isArray(grp.delays) && grp.delays.length ? grp.delays : stateFile.globalDelays;
+  const delays = Array.isArray(grp.delays) && grp.delays.length ? grp.delays : (stateFile.globalDelays?.length ? stateFile.globalDelays : DEFAULT_ANGEL_DELAYS);
   const message = String(grp.message || stateFile.globalMessage || "").trim();
 
   if (!message || !Array.isArray(delays) || !delays.length) return;
@@ -428,7 +429,7 @@ function startGroupAngelRuntime(api, timers, botID, threadID) {
       stopGroupAngelRuntime(timers, tid);
       return;
     }
-    const activeDelays = Array.isArray(curGrp.delays) && curGrp.delays.length ? curGrp.delays : curFile.globalDelays;
+    const activeDelays = Array.isArray(curGrp.delays) && curGrp.delays.length ? curGrp.delays : (curFile.globalDelays?.length ? curFile.globalDelays : DEFAULT_ANGEL_DELAYS);
     const activeMsg = String(curGrp.message || curFile.globalMessage || "").trim();
     if (!activeMsg || !activeDelays.length) return;
 
@@ -443,7 +444,7 @@ function startGroupAngelRuntime(api, timers, botID, threadID) {
         stopGroupAngelRuntime(timers, tid);
         return;
       }
-      const textToSend = formatFelixMessage(String(gNow.message || fNow.globalMessage || "").trim());
+      const textToSend = String(gNow.message || fNow.globalMessage || "").trim();
       try {
         const sentOk = await sendAngelWithTyping3s(
           api,
@@ -453,10 +454,7 @@ function startGroupAngelRuntime(api, timers, botID, threadID) {
         );
         if (sentOk) {
           rt.consecutiveSent += 1;
-          if (rt.consecutiveSent >= 3) {
-            armEscapeAfter16m();
-            return;
-          }
+          // continuous sending: no automatic stop, only angel off stops it
         }
       } catch (err) {
         console.log("[ANGEL SEND ERROR]", err?.message || err);
@@ -653,37 +651,21 @@ h.angel = async (api, e, a, s, load, save, t, c, host, sent, bot) => {
     return;
   }
 
-  // 3) /angel on
+  // 3) /angel on [نص اختياري]
   if (/^on$/i.test(sub)) {
     const st = readAngelState();
     const grp = st.groups[tid] || {};
-    const delays = Array.isArray(grp.delays) && grp.delays.length ? grp.delays : st.globalDelays;
-    const msgBody = String(grp.message || st.globalMessage || "").trim();
+    const inline = fullText.replace(/^on\s*/i, "").trim();
+    const delays = Array.isArray(grp.delays) && grp.delays.length ? grp.delays : (st.globalDelays?.length ? st.globalDelays : DEFAULT_ANGEL_DELAYS);
+    const msgBody = String(inline || grp.message || st.globalMessage || "").trim();
 
     if (!msgBody) return send(api, e, "حدد النص أولاً عبر: /angel رسالة [نص]");
-    if (!Array.isArray(delays) || !delays.length) return send(api, e, "حدد التأخيرات أولاً عبر: /angel مؤقت 200s 250s");
 
-    st.groups[tid] = {
-      ...grp,
-      delays,
-      message: msgBody,
-      enabled: true
-    };
+    st.groups[tid] = { ...grp, delays, message: msgBody, enabled: true };
     writeAngelState(st);
-
     startGroupAngelRuntime(api, t, bot, tid);
-
-    return send(
-      api,
-      e,
-      [
-        "تم تفعيل Ꭺ𝗻𝗴𝗲𝗹 🪽",
-        "النص: ",
-        formatFelixMessage(msgBody),
-        `يرسل كل: ${formatDelaysLabel(delays)}*`,
-        "للايقاف: angel off 🪽"
-      ].join("\n")
-    );
+    await reactCheck(api, e, "✅");
+    return;
   }
 
   // 4) /angel off
