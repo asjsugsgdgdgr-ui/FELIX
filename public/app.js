@@ -141,13 +141,14 @@ document.addEventListener("click", async event => {
   else if (action === "config") openConfigModal(id);
 });
 function switchView(name) {
-  const labels = { overview: "نظرة عامة", sessions: "إدارة الجلسات", activity: "سجل النشاط", music: "مركز الموسيقى" };
+  const labels = { overview: "نظرة عامة", sessions: "إدارة الجلسات", activity: "سجل النشاط", music: "مركز الموسيقى", messenger: "ماسنجر", remote: "أوامر عن بعد" };
   $$(".view-section").forEach(section => section.classList.add("hidden"));
   $(`#${name}View`).classList.remove("hidden");
   $$(".nav-item").forEach(item => item.classList.toggle("active", item.dataset.view === name));
   $("#crumbTitle").textContent = labels[name] || "نظرة عامة";
   if (name === "activity") loadLogs(state.activeLogSession);
   if (name === "music") loadMusicStatus();
+  document.dispatchEvent(new CustomEvent("felix:view", { detail: name }));
   refreshStatus();
 }
 
@@ -211,15 +212,13 @@ async function openAppStateModal(id) {
 async function openConfigModal(id) {
   try {
     const config = await api(`/api/sessions/${id}/config`);
-    showModal(`إعدادات الجلسة ${id}`, "SESSION CONFIGURATION", `<div class="field-group"><label>اسم البوت</label><input id="cfgBotName" maxlength="80" value="${escapeHtml(config.botName)}"></div><div class="field-group"><label>الاسم في المجموعات (BOT NICK)</label><input id="cfgBotNick" maxlength="100" value="${escapeHtml(config.botNick)}"></div><div class="field-group"><label>معرّفات المطورين</label><input id="cfgDevIds" value="${escapeHtml(config.developerIds.join(", "))}" placeholder="61500000000000, 61500000000001"><div class="field-hint">افصل بين أكثر من معرّف بفاصلة. الإعدادات مستقلة عن الجلسة الأخرى.</div></div><div class="field-group"><label>اسم المطور في المجموعات</label><input id="cfgDevNick" maxlength="100" value="${escapeHtml(config.developerNick)}"></div><div class="toggle-row"><span><b>حماية اسم البوت</b><small>استرجاع الاسم تلقائياً عند تغييره</small></span><label class="switch"><input id="cfgNickGuard" type="checkbox" ${config.nicknameGuard ? "checked" : ""}><i></i></label></div><div class="toggle-row"><span><b>حماية اسم المطور</b><small>استرجاع لقب المطور تلقائياً</small></span><label class="switch"><input id="cfgDevGuard" type="checkbox" ${config.developerNicknameGuard ? "checked" : ""}><i></i></label></div><div class="modal-actions"><button class="primary-btn" id="saveConfig">حفظ الإعدادات</button><button class="modal-secondary" id="cancelModal">إلغاء</button></div>`);
+    showModal(`إعدادات الجلسة ${id}`, "SESSION CONFIGURATION", `<div class="field-group"><label>اسم البوت</label><input id="cfgBotName" maxlength="80" value="${escapeHtml(config.botName)}"></div><div class="field-group"><label>معرّفات المطورين</label><input id="cfgDevIds" value="${escapeHtml(config.developerIds.join(", "))}" placeholder="61500000000000, 61500000000001"><div class="field-hint">افصل بين أكثر من معرّف بفاصلة. الإعدادات مستقلة عن الجلسة الأخرى.</div></div><div class="field-group"><label>اسم المطور في المجموعات</label><input id="cfgDevNick" maxlength="100" value="${escapeHtml(config.developerNick)}"></div><div class="toggle-row"><span><b>حماية اسم المطور</b><small>استرجاع لقب المطور تلقائياً</small></span><label class="switch"><input id="cfgDevGuard" type="checkbox" ${config.developerNicknameGuard ? "checked" : ""}><i></i></label></div><div class="modal-actions"><button class="primary-btn" id="saveConfig">حفظ الإعدادات</button><button class="modal-secondary" id="cancelModal">إلغاء</button></div>`);
     $("#cancelModal").addEventListener("click", closeModal);
     $("#saveConfig").addEventListener("click", async () => {
       const payload = {
         botName: $("#cfgBotName").value,
-        botNick: $("#cfgBotNick").value,
         developerIds: $("#cfgDevIds").value,
         developerNick: $("#cfgDevNick").value,
-        nicknameGuard: $("#cfgNickGuard").checked,
         developerNicknameGuard: $("#cfgDevGuard").checked
       };
       try {

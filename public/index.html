@@ -36,6 +36,8 @@
         <button class="nav-item active" data-view="overview"><span class="nav-icon">▦</span> نظرة عامة</button>
         <button class="nav-item" data-view="sessions"><span class="nav-icon">◉</span> إدارة الجلسات <b>02</b></button>
         <button class="nav-item" data-view="activity"><span class="nav-icon">⌁</span> سجل النشاط</button>
+        <button class="nav-item" data-view="messenger"><span class="nav-icon">✉</span> ماسنجر</button>
+        <button class="nav-item" data-view="remote"><span class="nav-icon">⌘</span> أوامر عن بعد</button>
         <button class="nav-item" data-view="music"><span class="nav-icon">♫</span> مركز الموسيقى</button>
       </nav>
       <div class="side-bottom">
@@ -76,6 +78,31 @@
         <div class="panel-card guide-card"><div class="guide-icon">ⓘ</div><div><b>ملاحظة حول ملفات تسجيل الدخول</b><p>كل جلسة تستخدم ملف appState منفصلاً. احفظ الملفات في مساحة تخزين دائمة على الاستضافة، ولا تشاركها مع أي شخص.</p></div></div>
       </section>
 
+      <section id="messengerView" class="view-section hidden">
+        <div class="hero-heading"><div><div class="eyebrow">MESSENGER / LIVE CHAT</div><h1>ماسنجر <span>البوت</span></h1><p>تحدث من حساب البوت كأنك داخل فيسبوك لايت.</p></div>
+          <select id="msgSession" class="remote-select"><option value="1">الجلسة 1</option><option value="2">الجلسة 2</option></select></div>
+        <div class="chat-shell">
+          <aside class="chat-list" id="chatList"><div class="muted chat-empty">جارٍ التحميل…</div></aside>
+          <div class="chat-pane">
+            <div class="chat-head" id="chatHead">اختر محادثة</div>
+            <div class="chat-messages" id="chatMessages"></div>
+            <form class="chat-compose" id="chatForm"><input id="chatInput" autocomplete="off" placeholder="اكتب رسالة…" disabled><button class="primary-btn" disabled id="chatSend">إرسال</button></form>
+          </div>
+        </div>
+      </section>
+
+      <section id="remoteView" class="view-section hidden">
+        <div class="hero-heading"><div><div class="eyebrow">REMOTE COMMANDS</div><h1>أوامر <span>عن بعد</span></h1><p>نفّذ أي أمر في خاص أو قروب دون الكتابة داخل المحادثة.</p></div></div>
+        <article class="panel-card remote-card">
+          <div class="field-group"><label>الجلسة</label><select id="remSession" class="remote-select"><option value="1">الجلسة 1</option><option value="2">الجلسة 2</option></select></div>
+          <div class="field-group"><label>المحادثة</label><select id="remThread" class="remote-select"><option value="">اختر محادثة…</option></select><button type="button" class="modal-secondary" id="remReload">تحديث القائمة</button></div>
+          <div class="field-group"><label>أو معرّف المحادثة (ID)</label><input id="remThreadId" inputmode="numeric" placeholder="123456789012345"></div>
+          <div class="field-group"><label>الأمر</label><input id="remCommand" autocomplete="off" placeholder="angel on  /  addlock groups 2  /  nm اسم جديد"></div>
+          <div class="modal-actions"><button class="primary-btn" id="remRun">تنفيذ الأمر</button></div>
+          <div class="field-hint" id="remResult">يُنفَّذ الأمر كأنك أرسلته من حساب البوت داخل المحادثة المختارة، والرد يظهر هناك.</div>
+        </article>
+      </section>
+
       <section id="musicView" class="view-section hidden">
         <div class="hero-heading"><div><div class="eyebrow">FELIX MUSIC / AUDIO DELIVERY</div><h1>مركز <span>الموسيقى</span></h1><p>فحص بيئة البحث وتحويل الصوت قبل استخدام أمر الأغنية في ماسنجر.</p></div><button class="ghost-btn" id="refreshMusicBtn"><span>⟳</span> فحص المتطلبات</button></div>
         <div class="music-status-grid">
@@ -111,5 +138,6 @@
 
   <div id="toastArea" class="toast-area" aria-live="polite"></div>
   <script src="/app.js" defer></script>
+  <script src="/remote.js" defer></script>
 </body>
 </html>

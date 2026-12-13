@@ -28,6 +28,9 @@ function resolveCookiesFile() {
   const candidates = [
     process.env.YTDLP_COOKIES_FILE,
     process.env.COOKIES_FILE,
+    path.join(getDataDir(), "cockis.txt"),
+    path.join(getFelixDir(), "cockis.txt"),
+    path.join(getRootDir(), "cockis.txt"),
     path.join(getDataDir(), "cookies.txt"),
     path.join(getFelixDir(), "cookies.txt"),
     path.join(getRootDir(), "cookies.txt")
@@ -50,7 +53,7 @@ function resolveCookiesFile() {
 function sanitizeYtDlpError(rawError, code) {
   const text = String(rawError || "").trim();
   if (/sign in to confirm you.?re not a bot/i.test(text)) {
-    return "يوتيوب يطلب تأكيد الحساب على عنوان السيرفر (أضف ملف cookies.txt لتجاوز الحظر).";
+    return "يوتيوب يطلب تأكيد الحساب على عنوان السيرفر (أضف ملف cockis.txt لتجاوز الحظر).";
   }
   if (/http error 429|too many requests/i.test(text)) {
     return "تم تجاوز حد الطلبات مؤقتاً على يوتيوب، حاول لاحقاً.";

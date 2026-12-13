@@ -223,10 +223,8 @@ function getSessionConfig(id) {
     : (session.DEV_ID ? [session.DEV_ID] : (id === "1" ? baseIds : []));
   return {
     botName: String(session.BOT_NAME || config.BOT_NAME || "FELIX"),
-    botNick: String(session.BOT_NICK || config.BOT_NICK || config.BOT_NAME || "FELIX"),
     developerIds: [...new Set(ids.map(String).filter(value => /^[0-9]{5,25}$/.test(value)))],
     developerNick: String(session.DEV_NICK || (id === "1" ? config.DEV_NICK : "") || ""),
-    nicknameGuard: (session.NICK_GUARD_ENABLED ?? config.NICK_GUARD_ENABLED) !== false,
     developerNicknameGuard: (session.DEV_NICK_GUARD_ENABLED ?? (id === "1" ? config.DEV_NICK_GUARD_ENABLED : undefined)) !== false
   };
 }
@@ -238,7 +236,6 @@ function saveSessionConfig(id, body) {
   const current = config.SESSIONS[id] && typeof config.SESSIONS[id] === "object" ? config.SESSIONS[id] : {};
 
   const botName = String(body.botName ?? current.BOT_NAME ?? "").trim().slice(0, 80);
-  const botNick = String(body.botNick ?? current.BOT_NICK ?? "").trim().slice(0, 100);
   const developerNick = String(body.developerNick ?? current.DEV_NICK ?? "").trim().slice(0, 100);
   const rawIds = Array.isArray(body.developerIds) ? body.developerIds : String(body.developerIds || "").split(/[\s,;]+/);
   const developerIds = [...new Set(rawIds.map(value => String(value).trim()).filter(Boolean))];
@@ -246,20 +243,34 @@ function saveSessionConfig(id, body) {
     throw new Error("كل معرّفات المطورين يجب أن تكون أرقام فيسبوك من 5 إلى 25 رقماً.");
   }
   if (developerIds.length > 10) throw new Error("الحد الأقصى 10 معرّفات للمطورين لكل جلسة.");
-  if (!botNick) throw new Error("اسم البوت في المجموعات مطلوب.");
 
   Object.assign(current, {
-    BOT_NAME: botName || botNick,
-    BOT_NICK: botNick,
+    BOT_NAME: botName || "FELIX",
     DEV_IDS: developerIds,
     DEV_ID: developerIds[0] || "",
     DEV_NICK: developerNick,
-    NICK_GUARD_ENABLED: body.nicknameGuard !== false,
+    NICK_GUARD_ENABLED: false,
     DEV_NICK_GUARD_ENABLED: body.developerNicknameGuard !== false
   });
   config.SESSIONS[id] = current;
   writeJsonAtomic(configFile, config);
   return getSessionConfig(id);
+}
+
+const restartFails = new Map();
+const remoteWaiters = new Map();
+let remoteSeq = 0;
+function remoteCall(sessionId, payload, timeoutMs = 45000) {
+  const child = processes.get(sessionId);
+  if (!child || child.exitCode !== null || child.signalCode !== null || !child.connected) {
+    return Promise.reject(new Error(`الجلسة ${sessionId} غير شغالة. شغّلها أولاً.`));
+  }
+  const id = `${Date.now()}-${++remoteSeq}`;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { remoteWaiters.delete(id); reject(new Error("انتهت مهلة الرد من البوت.")); }, timeoutMs);
+    remoteWaiters.set(id, { resolve, timer });
+    child.send({ ...payload, id }, error => { if (error) { clearTimeout(timer); remoteWaiters.delete(id); reject(error); } });
+  }).then(result => { if (!result.ok) throw new Error(result.error || "فشل التنفيذ."); return result; });
 }
 
 function startSession(id) {
@@ -280,8 +291,14 @@ function startSession(id) {
       FELIX_SESSION_ID: id,
       FELIX_DATA_DIR: DATA_DIR
     },
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: ["ignore", "pipe", "pipe", "ipc"],
     windowsHide: true
+  });
+  child.on("message", msg => {
+    if (msg && msg.type === "remote:result") {
+      const waiter = remoteWaiters.get(msg.id);
+      if (waiter) { remoteWaiters.delete(msg.id); clearTimeout(waiter.timer); waiter.resolve(msg); }
+    }
   });
   child.startedMs = Date.now();
   child.startedAt = new Date(child.startedMs).toISOString();
@@ -293,6 +310,15 @@ function startSession(id) {
   child.on("exit", (code, signal) => {
     pushLog(id, "panel", `توقفت الجلسة. code=${code ?? "null"}, signal=${signal || "-"}`);
     if (processes.get(id) === child) processes.delete(id);
+    // إعادة تشغيل تلقائية عند التوقف غير المقصود، مع تأخير متزايد.
+    if (!child.stopRequested) {
+      const uptime = Date.now() - child.startedMs;
+      const fails = uptime > 120000 ? 0 : (restartFails.get(id) || 0) + 1;
+      restartFails.set(id, fails);
+      const delay = Math.min(60000, 3000 * 2 ** Math.min(fails, 5));
+      pushLog(id, "panel", `إعادة تشغيل تلقائية للجلسة ${id} بعد ${Math.round(delay / 1000)} ثانية.`);
+      setTimeout(() => { if (!processes.get(id)) { try { startSession(id); } catch (e) { pushLog(id, "error", e.message); } } }, delay).unref?.();
+    }
   });
   return getStatus(id);
 }
@@ -302,6 +328,7 @@ function stopSession(id) {
   if (!child || child.exitCode !== null || child.signalCode !== null) {
     throw new Error(`الجلسة ${id} متوقفة بالفعل.`);
   }
+  child.stopRequested = true;
   if (child.killed) return { stopping: true, id, alreadyStopping: true };
   child.kill("SIGTERM");
   pushLog(id, "panel", `تم إرسال أمر إيقاف للجلسة ${id}.`);
@@ -469,6 +496,25 @@ async function handle(req, res) {
     return sendJson(res, 200, { sessions, totals, system: panel.system, panel });
   }
 
+  if (pathname.startsWith("/api/remote/")) {
+    const action = pathname.slice("/api/remote/".length);
+    const q = url.searchParams;
+    const body = req.method === "POST" ? await readBody(req) : {};
+    const sessionId = String(body.session || q.get("session") || "1");
+    if (!SESSION_IDS.includes(sessionId)) return sendJson(res, 400, { error: "جلسة غير معروفة." });
+    const threadID = String(body.threadID || q.get("threadID") || "").trim();
+    const text = String(body.text || "").slice(0, 4000);
+    try {
+      if (action === "threads" && req.method === "GET") return sendJson(res, 200, await remoteCall(sessionId, { type: "remote:threads" }));
+      if (action === "history" && req.method === "GET") return sendJson(res, 200, await remoteCall(sessionId, { type: "remote:history", threadID }));
+      if (action === "send" && req.method === "POST") return sendJson(res, 200, await remoteCall(sessionId, { type: "remote:send", threadID, text }));
+      if (action === "command" && req.method === "POST") return sendJson(res, 200, await remoteCall(sessionId, { type: "remote:command", threadID, text, isGroup: body.isGroup !== false }));
+    } catch (error) {
+      return sendJson(res, 400, { error: error.message });
+    }
+    return sendJson(res, 404, { error: "غير موجود." });
+  }
+
   if (pathname === "/api/music/status" && req.method === "GET") {
     const ytdlp = await checkExecutable(process.env.YTDLP_PATH || "yt-dlp");
     const ffmpeg = await checkExecutable("ffmpeg", ["-version"]);
@@ -505,6 +551,7 @@ async function handle(req, res) {
     if (action === "restart" && req.method === "POST") {
       const child = processes.get(id);
       if (child && child.exitCode === null && child.signalCode === null) {
+        child.stopRequested = true;
         if (!child.killed) child.kill("SIGTERM");
         const waitForExit = timeoutMs => new Promise(resolve => {
           if (child.exitCode !== null || child.signalCode !== null) return resolve(true);
@@ -573,10 +620,13 @@ function shutdown() {
   persistPanelStatus(false);
   for (const [id, child] of processes) {
     pushLog(id, "panel", "إيقاف البوت بسبب إغلاق لوحة التحكم.");
+    child.stopRequested = true;
     try { child.kill("SIGTERM"); } catch {}
   }
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 9000).unref();
 }
+process.on("uncaughtException", e => console.error("[PANEL] uncaught:", e?.message || e));
+process.on("unhandledRejection", e => console.error("[PANEL] rejection:", e?.message || e));
 process.on("SIGTERM", shutdown);
 process.on("SIGINT", shutdown);

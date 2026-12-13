@@ -1163,7 +1163,6 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
       const ds = getSessionDeveloperSettings(latest); config.DEV_ID = ds.id; config.DEV_IDS = ds.ids;
 
       const targets = [
-        ...(config.NICK_GUARD_ENABLED ? [{ id: String(BOT_ID), nickname: config.BOT_NICK, label: "البوت" }] : []),
         ...(config.DEV_NICK_GUARD_ENABLED ? config.DEV_IDS.filter(id => id !== String(BOT_ID)).map(id => ({ id, nickname: config.DEV_NICK, label: "المطور" })) : [])
       ].filter(t => t.nickname?.trim());
       if (!targets.length) return;
@@ -1223,7 +1222,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
   setInterval(discoverBotGroups, 1800000).unref?.();
   try { if (typeof api.setOptions === "function") api.setOptions({ listenEvents: true, selfListen: true }); } catch {}
 
-  api.listenMqtt(async (err, event) => {
+  const onEvent = async (err, event) => {
     if (err) {
       const txt = String(err?.message || err || "");
       if (/checkpoint|logged.?out|login required|invalid app.?state|session.{0,20}(expired|invalid)|authentication|not authenticated|too many sessions|multiple sessions|session limit|rate.?limit|temporarily blocked|http\s*429|\b429\b|\b368\b|\b1545012\b/i.test(txt)) {
@@ -1423,7 +1422,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
       }
     }
 
-    const builtIn = ["penterest", "مدة", "appstate", "groups", "cockis", "addadminbot", "adminbot", "nickbot", "orders", "addlock", "devil", "طلبات", "python"];
+    const builtIn = ["penterest", "مدة", "appstate", "groups", "cockis", "addadminbot", "adminbot", "orders", "addlock", "devil", "طلبات", "python"];
     const rxBuiltIn = new RegExp(`^(?:\\/|!)?(?:طلبات\\s+صداقة|${builtIn.join("|")})(\\s|$)`, "i");
     let cmd = null, args = [];
 
@@ -1432,8 +1431,6 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
       cmd = "طلبات"; args = rest ? ["طلبات", ...rest.split(/\s+/)] : ["طلبات"]; args.rawText = rest;
     } else if (body.startsWith(PREFIX)) {
       args = body.slice(PREFIX.length).trim().split(/\s+/); cmd = args[0].toLowerCase();
-    } else if (rxBuiltIn.test(body)) {
-      args = body.replace(/^(?:\/|!)/, "").trim().split(/\s+/); cmd = args[0].toLowerCase();
     } else if (data.freePrefix) {
       args = body.trim().split(/\s+/); cmd = args[0].toLowerCase();
     }
@@ -1444,7 +1441,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
     }
 
     if (builtIn.includes(cmd) && !commands[cmd]) {
-      const pub = data.publicMode === true;
+      const pub = data.publicMode !== false;
       if (!["مدة", "penterest", "orders", "python"].includes(cmd) && !canExecuteCommand({ cmd, isDeveloper, isOwner, isAdmin, publicMode: pub })) { stats.recordUnauthorized(cmd); return; }
       stats.recordCommand(cmd, senderID, event.threadID);
 
@@ -1510,23 +1507,10 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
         return;
       }
 
-      if (cmd === "nickbot") {
-        if (!isDeveloper && !isOwner) { await sendWithTyping3s(api, "⛔ للمطور أو المالك فقط.", event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
-        const nk = String(args.rawText || args.slice(1).join(" ") || "").trim();
-        if (!nk) { await sendWithTyping3s(api, "❌ اكتب الكنية المطلوبة.", event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
-        config.BOT_NICK = nk; config.NICK_GUARD_ENABLED = true;
-        try { saveConfigPatch(l => { l.BOT_NICK = nk; l.NICK_GUARD_ENABLED = true; l.SESSIONS = l.SESSIONS || {}; l.SESSIONS[SESSION_ID] = { ...(l.SESSIONS[SESSION_ID] || {}), BOT_NICK: nk, NICK_GUARD_ENABLED: true }; }); } catch {}
-        try { const d = loadData(); d.botNickProtection = nk; saveData(d); } catch {}
-        if (event.threadID) { try { await setNicknameCompat(nk, event.threadID, BOT_ID); } catch {} }
-        await checkBotNicknames().catch(() => {});
-        await sendWithTyping3s(api, `✅ تم حفظ وحماية كنية البوت (${nk}).`, event.threadID, event.messageID, isPrivate).catch(() => {});
-        return;
-      }
-
       if (cmd === "orders") {
         const cats = [
           { name: "ترفيه وأدوات", cmds: [["penterest", "بحث صور بنترست حتى 5 صور."], ["يافليكس", "رد فوري للأدمن والمطور (نعم ياربي)."], ["ping / كلمة / كذا / كرر / python", "أوامر سريعة مع كتابة وتأخير 3 ثواني."]] },
-          { name: "إدارة القروبات والطلبات", cmds: [["groups", "قائمة القروبات والطلبات (ارسال / اسم / فك / كنية / قبول)."], ["nickbot", "تغيير وحماية كنية البوت."], ["addlock", "حفظ/مسح في كل القروبات + addlock groups [رقم] للتشغيل بصمت."], ["devil", "إرسال متقطع بمدى ثواني ثم 16 دقيقة وهروب."], ["طلبات صداقة", "عرض وقبول أو حذف طلبات الصداقة."]] },
+          { name: "إدارة القروبات والطلبات", cmds: [["groups", "قائمة القروبات والطلبات (ارسال / اسم / فك / كنية / قبول)."], ["addlock", "حفظ/مسح في كل القروبات + addlock groups [رقم] للتشغيل بصمت."], ["devil", "إرسال متقطع بمدى ثواني ثم 16 دقيقة وهروب."], ["طلبات صداقة", "عرض وقبول أو حذف طلبات الصداقة."]] },
           { name: "الصلاحيات والجلسة والخاص", cmds: [["addadminbot", "إضافة أدمن للبوت."], ["adminbot", "عرض وحذف أدمن البوت."], ["appstate", "تشغيل/إيقاف تجديد الكوكيز كل 5 ساعات."], ["cockis", "فحص حالة الكوكيز."], ["خاص تشفير / خاص فك / خاص مشفر", "قفل وتشفير رسائل الخاص."]] },
           { name: "النظام", cmds: [["مدة", "حالة التشغيل والذاكرة والمعرّفات."]] }
         ];
@@ -1615,8 +1599,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
         }
 
         if (sub === "on" || sub === "تفعيل") {
-          const allGroups = await listAllBotGroups(currentTid);
-          const targetIds = [...new Set([...allGroups.map((g) => g.id), ...Object.keys(cfg), currentTid].filter(Boolean))];
+          const targetIds = [currentTid].filter(Boolean);
           for (const id of targetIds) {
             if (!cfg[id]) {
               cfg[id] = { enabled: true, accounts: [], links: [], pending: 0, lastEventAt: 0, lastSuccessAt: 0 };
@@ -1626,16 +1609,15 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
             }
           }
           saveAddLockConfig(cfg);
-          await sendWithTyping3s(api, `✅ تم تفعيل AddLock في جميع القروبات (${targetIds.length}).`, currentTid, event.messageID, isPrivate).catch(() => {});
+          await sendWithTyping3s(api, "✅ تم تفعيل AddLock في هذا القروب فقط.", currentTid, event.messageID, isPrivate).catch(() => {});
           return;
         }
 
         if (sub === "off" || sub === "إيقاف" || sub === "ايقاف") {
-          for (const id of Object.keys(cfg)) {
-            if (cfg[id]) cfg[id].enabled = false;
-          }
+          if (cfg[currentTid]) cfg[currentTid].enabled = false;
+          runtimeFor(currentTid).queue = 0;
           saveAddLockConfig(cfg);
-          await sendWithTyping3s(api, "🔓 تم إيقاف AddLock في جميع القروبات.", currentTid, event.messageID, isPrivate).catch(() => {});
+          await sendWithTyping3s(api, "🔓 تم إيقاف AddLock في هذا القروب.", currentTid, event.messageID, isPrivate).catch(() => {});
           return;
         }
 
@@ -1675,13 +1657,10 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
         }
 
         if (sub === "clear" || sub === "مسح") {
-          for (const id of Object.keys(cfg)) {
-            delete cfg[id];
-            const state = runtimeFor(id);
-            state.queue = 0;
-          }
+          delete cfg[currentTid];
+          runtimeFor(currentTid).queue = 0;
           saveAddLockConfig(cfg);
-          await sendWithTyping3s(api, "✅ تم مسح وإيقاف AddLock في جميع القروبات.", currentTid, event.messageID, isPrivate).catch(() => {});
+          await sendWithTyping3s(api, "✅ تم مسح وإيقاف AddLock في هذا القروب.", currentTid, event.messageID, isPrivate).catch(() => {});
           return;
         }
 
@@ -1712,8 +1691,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
           return;
         }
 
-        const allGroups = await listAllBotGroups(currentTid);
-        const targetGroups = [...new Set([...allGroups.map((g) => g.id), ...Object.keys(cfg), currentTid].filter(Boolean))];
+        const targetGroups = [currentTid].filter(Boolean);
         for (const gid of targetGroups) {
           if (!cfg[gid]) {
             cfg[gid] = { enabled: true, accounts: [], links: [], pending: 0, lastEventAt: 0, lastSuccessAt: 0 };
@@ -1731,8 +1709,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
         }
 
         let reply =
-          "✅ تم حفظ وتجهيز AddLock في جميع القروبات\n" +
-          `🌐 عدد القروبات المشمولة: ${targetGroups.length}\n` +
+          "✅ تم حفظ وتفعيل AddLock في هذا القروب فقط\n" +
           `👤 الحسابات المحفوظة: ${cfg[currentTid]?.accounts.length || clean.length}/${MAX_ADDLOCK_ACCOUNTS}`;
         if (failed.length) reply += `\n⚠️ تعذر حل ${failed.length} رابط.`;
 
@@ -1861,7 +1838,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
     if (!commands[cmd] && !hasCC) return;
 
     stats.recordCommand(cmd, senderID, event.threadID);
-    if (!canExecuteCommand({ cmd, isDeveloper, isOwner, isAdmin, publicMode: data.publicMode === true })) { stats.recordUnauthorized(cmd); return; }
+    if (!canExecuteCommand({ cmd, isDeveloper, isOwner, isAdmin, publicMode: data.publicMode !== false })) { stats.recordUnauthorized(cmd); return; }
 
     await triggerTypingCompat(api, event.threadID);
     await new Promise((r) => setTimeout(r, 3000));
@@ -1876,5 +1853,42 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
         await commands[cmd](api, event, args, startTime, loadData, saveData, automicTimers, config, hostingInfo, botSentMessages, BOT_ID, Object.keys(commands), Object.keys(customCommands).filter(n => !commands[n] && customCommands[n]?.enabled === true), commands, { isDeveloper, isOwner, isAdmin });
       }
     } catch (e) { stats.recordCommandError(cmd); console.log("خطأ:", e?.message || e); }
-  });
+  };
+  api.listenMqtt(onEvent);
+
+  // ===== التحكم عن بعد من اللوحة (IPC) =====
+  if (typeof process.send === "function") {
+    const reply = (id, payload) => { try { process.send({ type: "remote:result", id, ...payload }); } catch {} };
+    process.on("message", async (msg) => {
+      if (!msg || typeof msg !== "object" || !String(msg.type || "").startsWith("remote:")) return;
+      const id = msg.id;
+      try {
+        const tid = String(msg.threadID || "").trim();
+        if (msg.type === "remote:threads") {
+          const list = (await getThreadListSafe(api, 40, null, ["INBOX"])) || [];
+          return reply(id, { ok: true, threads: list.map(t => ({ id: String(t.threadID), name: String(t.name || t.threadName || t.threadID), isGroup: t.isGroup === true, snippet: String(t.snippet || "").slice(0, 80), unread: Number(t.unreadCount) || 0 })) });
+        }
+        if (!/^\d{5,30}$/.test(tid)) return reply(id, { ok: false, error: "معرّف المحادثة غير صحيح." });
+        if (msg.type === "remote:history") {
+          const hist = await new Promise((resolve, reject) => api.getThreadHistory(tid, 30, null, (e, h) => e ? reject(e) : resolve(h || [])));
+          return reply(id, { ok: true, botID: String(BOT_ID), messages: hist.map(m => ({ id: String(m.messageID || ""), sender: String(m.senderID || ""), senderName: String(m.senderName || ""), body: String(m.body || (m.attachments?.length ? "[مرفق]" : "")), ts: Number(m.timestamp) || 0 })) });
+        }
+        const text = String(msg.text || "").trim();
+        if (!text) return reply(id, { ok: false, error: "النص فارغ." });
+        if (msg.type === "remote:send") {
+          // رسالة عادية من حساب البوت؛ لا تمر عبر معالج الأوامر.
+          await sendMessageAsync(api, text, tid);
+          return reply(id, { ok: true });
+        }
+        if (msg.type === "remote:command") {
+          const prefix = String(loadData().prefix || "/");
+          const body = text.startsWith(prefix) ? text : prefix + text;
+          const fake = { type: "message", threadID: tid, senderID: String(BOT_ID), messageID: `remote.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`, body, isGroup: msg.isGroup !== false, mentions: {}, attachments: [], timestamp: String(Date.now()) };
+          onEvent(null, fake).catch(e => console.log("خطأ أمر عن بعد:", e?.message || e));
+          return reply(id, { ok: true, command: body });
+        }
+        reply(id, { ok: false, error: "نوع غير معروف." });
+      } catch (e) { reply(id, { ok: false, error: String(e?.message || e).slice(0, 200) }); }
+    });
+  }
 });
