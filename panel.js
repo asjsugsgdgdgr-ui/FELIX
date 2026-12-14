@@ -257,7 +257,23 @@ function saveSessionConfig(id, body) {
   return getSessionConfig(id);
 }
 
-const restartFails = new Map();
+const restartHistory = new Map();
+// ذاكرة الرسائل في اللوحة: تُملأ من أحداث البوت الحية، فلا نسأل فيسبوك إلا مرة عند فتح المحادثة.
+const remoteBuffers = new Map();
+function remoteBuffer(sessionId, threadID) {
+  const key = `${sessionId}:${threadID}`;
+  if (!remoteBuffers.has(key)) remoteBuffers.set(key, { primed: false, messages: [] });
+  if (remoteBuffers.size > 80) remoteBuffers.delete(remoteBuffers.keys().next().value);
+  return remoteBuffers.get(key);
+}
+function addRemoteMessage(sessionId, threadID, message) {
+  const buf = remoteBuffer(sessionId, threadID);
+  if (message.id && buf.messages.some(m => m.id === message.id)) return;
+  buf.messages.push(message);
+  if (buf.messages.length > 80) buf.messages.shift();
+}
+const lastRemoteSend = new Map();
+const lastStartAt = new Map();
 const remoteWaiters = new Map();
 let remoteSeq = 0;
 function remoteCall(sessionId, payload, timeoutMs = 45000) {
@@ -278,6 +294,11 @@ function startSession(id) {
   if (current && current.exitCode === null && current.signalCode === null) {
     throw new Error(`الجلسة ${id} تعمل بالفعل أو يجري إيقافها.`);
   }
+  const lastStart = lastStartAt.get(id) || 0;
+  if (Date.now() - lastStart < 30000) {
+    throw new Error(`انتظر ${Math.ceil((30000 - (Date.now() - lastStart)) / 1000)} ثانية قبل إعادة تشغيل الجلسة ${id}؛ تسجيل الدخول المتكرر قد يسبب حظر الحساب.`);
+  }
+  lastStartAt.set(id, Date.now());
   const appStatePath = sessionPaths(id).appState;
   if (!fs.existsSync(appStatePath)) {
     throw new Error(`ملف جلسة ${id} غير موجود. ارفع appState أولاً.`);
@@ -295,6 +316,10 @@ function startSession(id) {
     windowsHide: true
   });
   child.on("message", msg => {
+    if (msg && msg.type === "remote:event" && msg.threadID && msg.message) {
+      addRemoteMessage(id, msg.threadID, msg.message);
+      return;
+    }
     if (msg && msg.type === "remote:result") {
       const waiter = remoteWaiters.get(msg.id);
       if (waiter) { remoteWaiters.delete(msg.id); clearTimeout(waiter.timer); waiter.resolve(msg); }
@@ -310,12 +335,18 @@ function startSession(id) {
   child.on("exit", (code, signal) => {
     pushLog(id, "panel", `توقفت الجلسة. code=${code ?? "null"}, signal=${signal || "-"}`);
     if (processes.get(id) === child) processes.delete(id);
-    // إعادة تشغيل تلقائية عند التوقف غير المقصود، مع تأخير متزايد.
-    if (!child.stopRequested) {
-      const uptime = Date.now() - child.startedMs;
-      const fails = uptime > 120000 ? 0 : (restartFails.get(id) || 0) + 1;
-      restartFails.set(id, fails);
-      const delay = Math.min(60000, 3000 * 2 ** Math.min(fails, 5));
+    // إعادة تشغيل تلقائية بحذر: كل تسجيل دخول جديد قد يسبب حظر/تقييد الحساب،
+    // لذلك التأخير لا يقل عن دقيقتين، والحد 3 محاولات في الساعة، ثم نتوقف وننتظر المستخدم.
+    if (!child.stopRequested && code !== 0) {
+      const now = Date.now();
+      const history = (restartHistory.get(id) || []).filter(t => now - t < 3600000);
+      if (history.length >= 3) {
+        pushLog(id, "panel", `توقفت الجلسة ${id} أكثر من مرة؛ أوقفت إعادة التشغيل التلقائية لحماية الحساب. شغّلها يدوياً بعد التأكد من الكوكيز.`);
+        return;
+      }
+      history.push(now);
+      restartHistory.set(id, history);
+      const delay = 120000 * history.length;
       pushLog(id, "panel", `إعادة تشغيل تلقائية للجلسة ${id} بعد ${Math.round(delay / 1000)} ثانية.`);
       setTimeout(() => { if (!processes.get(id)) { try { startSession(id); } catch (e) { pushLog(id, "error", e.message); } } }, delay).unref?.();
     }
@@ -505,10 +536,46 @@ async function handle(req, res) {
     const threadID = String(body.threadID || q.get("threadID") || "").trim();
     const text = String(body.text || "").slice(0, 4000);
     try {
-      if (action === "threads" && req.method === "GET") return sendJson(res, 200, await remoteCall(sessionId, { type: "remote:threads" }));
-      if (action === "history" && req.method === "GET") return sendJson(res, 200, await remoteCall(sessionId, { type: "remote:history", threadID }));
+      if (action === "threads" && req.method === "GET") return sendJson(res, 200, await remoteCall(sessionId, { type: "remote:threads", force: q.get("force") === "1" }));
+      if (action === "history" && req.method === "GET") {
+        const buf = remoteBuffer(sessionId, threadID);
+        if (!buf.primed) {
+          const result = await remoteCall(sessionId, { type: "remote:history", threadID });
+          const live = buf.messages;
+          buf.messages = result.messages.filter(m => !live.some(l => l.id && l.id === m.id)).concat(live).sort((a, b) => a.ts - b.ts);
+          buf.primed = true;
+          buf.botID = result.botID;
+        }
+        return sendJson(res, 200, { ok: true, botID: buf.botID || "", messages: buf.messages });
+      }
+      if ((action === "send" || action === "sendimage" || action === "command") && req.method === "POST") {
+        // حد أدنى 1.5 ثانية بين الإرسالات من اللوحة لحماية الحساب من الحظر.
+        const last = lastRemoteSend.get(sessionId) || 0;
+        if (Date.now() - last < 1500) return sendJson(res, 429, { error: "أرسل ببطء: انتظر ثانية ونصف بين الرسائل." });
+        lastRemoteSend.set(sessionId, Date.now());
+      }
       if (action === "send" && req.method === "POST") return sendJson(res, 200, await remoteCall(sessionId, { type: "remote:send", threadID, text }));
+      if (action === "sendimage" && req.method === "POST") {
+        const match = /^data:image\/(jpeg|png|webp|gif);base64,([A-Za-z0-9+/=]+)$/.exec(String(body.image || ""));
+        if (!match) return sendJson(res, 400, { error: "صورة غير صالحة." });
+        const file = path.join(os.tmpdir(), `felix-up-${Date.now()}-${crypto.randomBytes(4).toString("hex")}.${match[1] === "jpeg" ? "jpg" : match[1]}`);
+        fs.writeFileSync(file, Buffer.from(match[2], "base64"), { mode: 0o600 });
+        try { return sendJson(res, 200, await remoteCall(sessionId, { type: "remote:sendimage", threadID, text, file })); }
+        catch (error) { try { fs.unlinkSync(file); } catch {} throw error; }
+      }
       if (action === "command" && req.method === "POST") return sendJson(res, 200, await remoteCall(sessionId, { type: "remote:command", threadID, text, isGroup: body.isGroup !== false }));
+      if (action === "img" && req.method === "GET") {
+        let target;
+        try { target = new URL(q.get("url") || ""); } catch { return sendJson(res, 400, { error: "رابط غير صالح." }); }
+        if (target.protocol !== "https:" || !/(^|\.)(fbcdn\.net|facebook\.com|fbsbx\.com)$/i.test(target.hostname)) return sendJson(res, 400, { error: "مصدر الصورة غير مسموح." });
+        const upstream = await fetch(target, { signal: AbortSignal.timeout(15000) });
+        const type = String(upstream.headers.get("content-type") || "");
+        if (!upstream.ok || !type.startsWith("image/")) return sendJson(res, 404, { error: "الصورة غير متاحة." });
+        const buffer = Buffer.from(await upstream.arrayBuffer());
+        if (buffer.length > 8 * 1024 * 1024) return sendJson(res, 400, { error: "الصورة كبيرة." });
+        res.writeHead(200, { "Content-Type": type, "Cache-Control": "private, max-age=3600", "X-Content-Type-Options": "nosniff" });
+        return res.end(buffer);
+      }
     } catch (error) {
       return sendJson(res, 400, { error: error.message });
     }
@@ -606,12 +673,14 @@ server.listen(PORT, HOST, () => {
   panelStatusTimer = setInterval(() => persistPanelStatus(true), 2000);
   panelStatusTimer.unref?.();
   if (String(process.env.AUTO_START_SESSIONS || "true").toLowerCase() !== "false") {
-    for (const id of SESSION_IDS) {
-      if (fs.existsSync(sessionPaths(id).appState)) {
-        try { startSession(id); }
+    // لا نسجل دخول الجلستين في نفس اللحظة: فاصل 60 ثانية بينهما.
+    SESSION_IDS.filter(id => fs.existsSync(sessionPaths(id).appState)).forEach((id, index) => {
+      const timer = setTimeout(() => {
+        try { if (!processes.get(id)) startSession(id); }
         catch (error) { pushLog(id, "panel", `تعذر التشغيل التلقائي: ${error.message}`); }
-      }
-    }
+      }, index * 60000);
+      timer.unref?.();
+    });
   }
 });
 
