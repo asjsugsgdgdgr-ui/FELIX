@@ -10,13 +10,29 @@
   };
   const note = (m, e) => { const n = document.createElement("div"); n.className = "toast" + (e ? " error" : ""); n.textContent = m; $("#toastArea").appendChild(n); setTimeout(() => n.remove(), 3700); };
   const chat = { threads: [], current: null, botID: "", timer: null };
+  const SECTION = { inbox: "", pending: "طلب", other: "طلب", archived: "أرشيف" };
+  const matchFilter = (t, f) => f === "all" || (f === "private" && !t.isGroup && t.section === "inbox") || (f === "group" && t.isGroup) || (f === "pending" && (t.section === "pending" || t.section === "other")) || (f === "archived" && t.section === "archived");
+  const label = t => `${t.isGroup ? "👥" : "👤"} ${t.name}${SECTION[t.section] ? " [" + SECTION[t.section] + "]" : ""}`;
 
-  async function loadThreads(sessionId, listEl, selectEl) {
+  function renderList(listEl) {
+    const f = $("#chatFilter").value;
+    const rows = chat.threads.filter(t => matchFilter(t, f));
+    listEl.innerHTML = rows.length ? rows.map(t => `<button class="chat-item" data-tid="${esc(t.id)}"><b>${esc(label(t))}</b><small>${esc(t.snippet)}</small></button>`).join("") : '<div class="muted chat-empty">لا توجد محادثات.</div>';
+    if (chat.current) document.querySelectorAll(".chat-item").forEach(b => b.classList.toggle("active", b.dataset.tid === chat.current));
+  }
+
+  async function loadThreads(sessionId, listEl, selectEl, force) {
     try {
-      const d = await call(`/api/remote/threads?session=${sessionId}`);
+      const d = await call(`/api/remote/threads?session=${sessionId}${force ? "&force=1" : ""}`);
       chat.threads = d.threads;
-      if (listEl) listEl.innerHTML = d.threads.length ? d.threads.map(t => `<button class="chat-item" data-tid="${esc(t.id)}"><b>${esc(t.name)}${t.isGroup ? " 👥" : ""}</b><small>${esc(t.snippet)}</small></button>`).join("") : '<div class="muted chat-empty">لا توجد محادثات.</div>';
-      if (selectEl) selectEl.innerHTML = '<option value="">اختر محادثة…</option>' + d.threads.map(t => `<option value="${esc(t.id)}">${esc(t.name)}${t.isGroup ? " (قروب)" : " (خاص)"}</option>`).join("");
+      if (listEl) renderList(listEl);
+      if (selectEl) {
+        const groups = [["inbox", "الخاص والقروبات"], ["pending", "طلبات المراسلة"], ["other", "رسائل أخرى"], ["archived", "الأرشيف"]];
+        selectEl.innerHTML = '<option value="">اختر محادثة…</option>' + groups.map(([k, title]) => {
+          const rows = d.threads.filter(t => t.section === k);
+          return rows.length ? `<optgroup label="${title}">${rows.map(t => `<option value="${esc(t.id)}">${esc(label(t))}</option>`).join("")}</optgroup>` : "";
+        }).join("");
+      }
     } catch (e) {
       if (listEl) listEl.innerHTML = `<div class="muted chat-empty">${esc(e.message)}</div>`;
       note(e.message, true);
@@ -30,9 +46,10 @@
       chat.botID = d.botID;
       const box = $("#chatMessages");
       const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
-      box.innerHTML = d.messages.map(m => `<div class="bubble ${m.sender === d.botID ? "me" : ""}">${m.sender !== d.botID ? `<small>${esc(m.senderName || m.sender)}</small>` : ""}${esc(m.body)}</div>`).join("");
+      const att = m => (m.attachments || []).map(a => /photo|image|animated_image|sticker/i.test(a.type) && a.url ? `<img class="chat-img" loading="lazy" src="/api/remote/img?session=${$("#msgSession").value}&url=${encodeURIComponent(a.url)}" alt="">` : `<em>[${esc(a.type || "مرفق")}${a.name ? ": " + esc(a.name) : ""}]</em>`).join("");
+      box.innerHTML = d.messages.map(m => `<div class="bubble ${m.sender === d.botID ? "me" : ""}">${m.sender !== d.botID ? `<small>${esc(m.senderName || m.sender)}</small>` : ""}${att(m)}${esc(m.body)}</div>`).join("");
       if (atBottom) box.scrollTop = box.scrollHeight;
-    } catch {}
+    } catch (e) { if (!chat.errShown) { chat.errShown = true; note(e.message, true); } }
   }
 
   function openChat(tid) {
@@ -53,9 +70,23 @@
     $("#chatInput").value = "";
     try { await call("/api/remote/send", { session: $("#msgSession").value, threadID: chat.current, text }); setTimeout(loadHistory, 800); } catch (err) { note(err.message, true); }
   });
-  $("#msgSession").addEventListener("change", () => { chat.current = null; loadThreads($("#msgSession").value, $("#chatList")); });
+  $("#chatFilter").addEventListener("change", () => renderList($("#chatList")));
+  $("#chatImage").addEventListener("change", async e => {
+    const file = e.target.files[0]; e.target.value = "";
+    if (!file || !chat.current) return;
+    try {
+      const bmp = await createImageBitmap(file);
+      const scale = Math.min(1, 1280 / Math.max(bmp.width, bmp.height));
+      const cv = document.createElement("canvas"); cv.width = Math.round(bmp.width * scale); cv.height = Math.round(bmp.height * scale);
+      cv.getContext("2d").drawImage(bmp, 0, 0, cv.width, cv.height);
+      const image = cv.toDataURL("image/jpeg", 0.82);
+      await call("/api/remote/sendimage", { session: $("#msgSession").value, threadID: chat.current, text: "", image });
+      note("تم إرسال الصورة."); setTimeout(loadHistory, 1500);
+    } catch (err) { note(err.message || "تعذر إرسال الصورة.", true); }
+  });
+  $("#msgSession").addEventListener("change", () => { chat.current = null; chat.errShown = false; loadThreads($("#msgSession").value, $("#chatList")); });
 
-  $("#remReload").addEventListener("click", () => loadThreads($("#remSession").value, null, $("#remThread")));
+  $("#remReload").addEventListener("click", () => loadThreads($("#remSession").value, null, $("#remThread"), true));
   $("#remSession").addEventListener("change", () => loadThreads($("#remSession").value, null, $("#remThread")));
   $("#remRun").addEventListener("click", async () => {
     const threadID = $("#remThreadId").value.trim() || $("#remThread").value;
@@ -75,7 +106,7 @@
     clearInterval(chat.timer);
     if (e.detail === "messenger") {
       loadThreads($("#msgSession").value, $("#chatList"));
-      chat.timer = setInterval(loadHistory, 5000);
+      chat.timer = setInterval(() => { if (!document.hidden) loadHistory(); }, 4000);
     }
     if (e.detail === "remote") loadThreads($("#remSession").value, null, $("#remThread"));
   });

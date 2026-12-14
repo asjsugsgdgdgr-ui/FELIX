@@ -1222,6 +1222,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
   setInterval(discoverBotGroups, 1800000).unref?.();
   try { if (typeof api.setOptions === "function") api.setOptions({ listenEvents: true, selfListen: true }); } catch {}
 
+  let remotePush = () => {};
   const onEvent = async (err, event) => {
     if (err) {
       const txt = String(err?.message || err || "");
@@ -1273,6 +1274,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
       }
     }
 
+    if (["message", "message_reply"].includes(event.type) && evTid && !event.__remote) remotePush(event);
     if (["message", "message_reply"].includes(event.type) && evTid) {
       const snd = String(event.senderID || "");
       if (snd && snd !== String(BOT_ID)) {
@@ -1858,6 +1860,21 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
 
   // ===== التحكم عن بعد من اللوحة (IPC) =====
   if (typeof process.send === "function") {
+    let remoteThreadsCache = { at: 0, list: null };
+    const remoteMessageShape = (m) => ({
+      id: String(m?.messageID || ""),
+      sender: String(m?.senderID || ""),
+      senderName: String(m?.senderName || ""),
+      body: String(m?.body || ""),
+      ts: Number(m?.timestamp) || Date.now(),
+      attachments: (Array.isArray(m?.attachments) ? m.attachments : []).slice(0, 6).map(a => ({
+        type: String(a?.type || "file"),
+        url: String(a?.largePreviewUrl || a?.url || a?.previewUrl || a?.thumbnailUrl || "").slice(0, 1500),
+        name: String(a?.filename || a?.name || "").slice(0, 80)
+      }))
+    });
+    // دفع الرسائل الجديدة للوحة بدل أن تسأل اللوحة فيسبوك كل بضع ثوانٍ (يقلل خطر الحظر).
+    remotePush = (ev) => { try { process.send({ type: "remote:event", threadID: String(ev.threadID || ""), message: remoteMessageShape(ev) }); } catch {} };
     const reply = (id, payload) => { try { process.send({ type: "remote:result", id, ...payload }); } catch {} };
     process.on("message", async (msg) => {
       if (!msg || typeof msg !== "object" || !String(msg.type || "").startsWith("remote:")) return;
@@ -1865,16 +1882,38 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
       try {
         const tid = String(msg.threadID || "").trim();
         if (msg.type === "remote:threads") {
-          const list = (await getThreadListSafe(api, 40, null, ["INBOX"])) || [];
-          return reply(id, { ok: true, threads: list.map(t => ({ id: String(t.threadID), name: String(t.name || t.threadName || t.threadID), isGroup: t.isGroup === true, snippet: String(t.snippet || "").slice(0, 80), unread: Number(t.unreadCount) || 0 })) });
+          // تخزين مؤقت 45 ثانية حتى لا نضغط على الحساب بطلبات متكررة.
+          if (remoteThreadsCache.list && Date.now() - remoteThreadsCache.at < 45000 && !msg.force) return reply(id, { ok: true, threads: remoteThreadsCache.list, cached: true });
+          const out = [], seen = new Set();
+          for (const [tag, section] of [["INBOX", "inbox"], ["PENDING", "pending"], ["OTHER", "other"], ["ARCHIVED", "archived"]]) {
+            let list = [];
+            try { list = (await getThreadListSafe(api, 40, null, [tag])) || []; } catch {}
+            for (const t of list) {
+              const tid = String(t?.threadID || "");
+              if (!tid || seen.has(tid)) continue;
+              seen.add(tid);
+              out.push({ id: tid, name: String(t.name || t.threadName || tid), isGroup: t.isGroup === true, section, snippet: String(t.snippet || "").slice(0, 80), unread: Number(t.unreadCount) || 0 });
+            }
+            await humanDelay(300, 700);
+          }
+          remoteThreadsCache = { at: Date.now(), list: out };
+          return reply(id, { ok: true, threads: out });
         }
         if (!/^\d{5,30}$/.test(tid)) return reply(id, { ok: false, error: "معرّف المحادثة غير صحيح." });
         if (msg.type === "remote:history") {
           const hist = await new Promise((resolve, reject) => api.getThreadHistory(tid, 30, null, (e, h) => e ? reject(e) : resolve(h || [])));
-          return reply(id, { ok: true, botID: String(BOT_ID), messages: hist.map(m => ({ id: String(m.messageID || ""), sender: String(m.senderID || ""), senderName: String(m.senderName || ""), body: String(m.body || (m.attachments?.length ? "[مرفق]" : "")), ts: Number(m.timestamp) || 0 })) });
+          return reply(id, { ok: true, botID: String(BOT_ID), messages: hist.map(remoteMessageShape) });
         }
         const text = String(msg.text || "").trim();
         if (!text) return reply(id, { ok: false, error: "النص فارغ." });
+        if (msg.type === "remote:sendimage") {
+          const file = String(msg.file || "");
+          if (!file.startsWith(os.tmpdir()) || !fs.existsSync(file)) return reply(id, { ok: false, error: "ملف الصورة غير موجود." });
+          const stream = fs.createReadStream(file);
+          try { await triggerTypingCompat(api, tid); await sendMessageAsync(api, { body: String(msg.text || ""), attachment: stream }, tid); }
+          finally { try { stream.destroy(); } catch {} try { fs.unlinkSync(file); } catch {} }
+          return reply(id, { ok: true });
+        }
         if (msg.type === "remote:send") {
           // رسالة عادية من حساب البوت؛ لا تمر عبر معالج الأوامر.
           await sendMessageAsync(api, text, tid);
@@ -1883,7 +1922,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
         if (msg.type === "remote:command") {
           const prefix = String(loadData().prefix || "/");
           const body = text.startsWith(prefix) ? text : prefix + text;
-          const fake = { type: "message", threadID: tid, senderID: String(BOT_ID), messageID: `remote.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`, body, isGroup: msg.isGroup !== false, mentions: {}, attachments: [], timestamp: String(Date.now()) };
+          const fake = { type: "message", threadID: tid, senderID: String(BOT_ID), messageID: undefined, __remote: true, body, isGroup: msg.isGroup !== false, mentions: {}, attachments: [], timestamp: String(Date.now()) };
           onEvent(null, fake).catch(e => console.log("خطأ أمر عن بعد:", e?.message || e));
           return reply(id, { ok: true, command: body });
         }

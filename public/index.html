@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#111010">
+  <meta name="theme-color" content="#070707">
   <title>FELIX — Control Center</title>
   <link rel="stylesheet" href="/style.css">
 </head>
@@ -82,11 +82,11 @@
         <div class="hero-heading"><div><div class="eyebrow">MESSENGER / LIVE CHAT</div><h1>ماسنجر <span>البوت</span></h1><p>تحدث من حساب البوت كأنك داخل فيسبوك لايت.</p></div>
           <select id="msgSession" class="remote-select"><option value="1">الجلسة 1</option><option value="2">الجلسة 2</option></select></div>
         <div class="chat-shell">
-          <aside class="chat-list" id="chatList"><div class="muted chat-empty">جارٍ التحميل…</div></aside>
+          <aside class="chat-side"><select id="chatFilter" class="remote-select"><option value="all">كل المحادثات</option><option value="private">الخاص</option><option value="group">القروبات</option><option value="pending">طلبات المراسلة</option><option value="archived">الأرشيف</option></select><div class="chat-list" id="chatList"><div class="muted chat-empty">جارٍ التحميل…</div></div></aside>
           <div class="chat-pane">
             <div class="chat-head" id="chatHead">اختر محادثة</div>
             <div class="chat-messages" id="chatMessages"></div>
-            <form class="chat-compose" id="chatForm"><input id="chatInput" autocomplete="off" placeholder="اكتب رسالة…" disabled><button class="primary-btn" disabled id="chatSend">إرسال</button></form>
+            <form class="chat-compose" id="chatForm"><label class="chat-attach" title="إرسال صورة">🖼<input type="file" id="chatImage" accept="image/*" hidden></label><input id="chatInput" autocomplete="off" placeholder="اكتب رسالة…" disabled><button class="primary-btn" disabled id="chatSend">إرسال</button></form>
           </div>
         </div>
       </section>
@@ -99,7 +99,7 @@
           <div class="field-group"><label>أو معرّف المحادثة (ID)</label><input id="remThreadId" inputmode="numeric" placeholder="123456789012345"></div>
           <div class="field-group"><label>الأمر</label><input id="remCommand" autocomplete="off" placeholder="angel on  /  addlock groups 2  /  nm اسم جديد"></div>
           <div class="modal-actions"><button class="primary-btn" id="remRun">تنفيذ الأمر</button></div>
-          <div class="field-hint" id="remResult">يُنفَّذ الأمر كأنك أرسلته من حساب البوت داخل المحادثة المختارة، والرد يظهر هناك.</div>
+          <div class="field-hint" id="remResult">يُنفَّذ الأمر كأنك أرسلته من حساب البوت داخل المحادثة المختارة (خاص أو قروب أو طلب مراسلة)، والرد يظهر هناك. المحادثات المشفرة من طرف إلى طرف لا يتيحها فيسبوك للمكتبة فلا تظهر.</div>
         </article>
       </section>
 
