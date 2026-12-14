@@ -663,8 +663,9 @@ h.angel = async (api, e, a, s, load, save, t, c, host, sent, bot) => {
 
     st.groups[tid] = { ...grp, delays, message: msgBody, enabled: true };
     writeAngelState(st);
+    // يرسل النص فورًا ثم يبدأ التكرار على الفواصل، بدون أي تفاعل أو رسالة تأكيد.
+    try { await api.sendMessage(msgBody, tid); } catch (err) { console.log("[ANGEL FIRST SEND ERROR]", err?.message || err); }
     startGroupAngelRuntime(api, t, bot, tid);
-    await reactCheck(api, e, "✅");
     return;
   }
 

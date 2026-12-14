@@ -59,7 +59,7 @@ const command = async (api, event, args, startTime, loadData, saveData) => {
 
   // التغيير الأول بصمت: لا تظهر أي رسالة خطأ إن فشل، والحماية تعيد المحاولة.
   try { await api.gcname(newName, threadID); } catch (e) {}
-  try { await api.setMessageReactionMqtt?.("✅", String(event.messageID), threadID); } catch (e) {}
+  if (event.messageID) try { await api.setMessageReactionMqtt?.("✅", String(event.messageID), threadID); } catch (e) {}
 };
 
 
