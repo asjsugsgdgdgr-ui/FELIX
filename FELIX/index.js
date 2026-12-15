@@ -266,7 +266,7 @@ const privateConfig = {
   authorizedUsers: new Set()
 };
 
-function encryptText(plainText, secret = privateConfig.secretKey) {
+function encryptPayload(plainText, secret = privateConfig.secretKey) {
   if (typeof edwinFca?.encryptText === "function") {
     return edwinFca.encryptText(plainText, secret);
   }
@@ -278,21 +278,28 @@ function encryptText(plainText, secret = privateConfig.secretKey) {
   return `ENC:${iv.toString("base64")}:${tag.toString("base64")}:${enc.toString("base64")}`;
 }
 
-function decryptText(payload, secret = privateConfig.secretKey) {
+function decryptPayload(payload, secret = privateConfig.secretKey) {
   if (typeof edwinFca?.decryptText === "function") {
     return edwinFca.decryptText(payload, secret);
   }
   if (!payload || !String(payload).startsWith("ENC:")) return String(payload);
   const parts = String(payload).split(":");
   if (parts.length !== 4) return String(payload);
-  const iv = Buffer.from(parts[1], "base64");
-  const tag = Buffer.from(parts[2], "base64");
-  const enc = Buffer.from(parts[3], "base64");
-  const key = crypto.createHash("sha256").update(String(secret)).digest();
-  const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
-  decipher.setAuthTag(tag);
-  return Buffer.concat([decipher.update(enc), decipher.final()]).toString("utf8");
+  try {
+    const iv = Buffer.from(parts[1], "base64");
+    const tag = Buffer.from(parts[2], "base64");
+    const enc = Buffer.from(parts[3], "base64");
+    const key = crypto.createHash("sha256").update(String(secret)).digest();
+    const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(enc), decipher.final()]).toString("utf8");
+  } catch {
+    return String(payload);
+  }
 }
+
+const encryptText = encryptPayload;
+const decryptText = decryptPayload;
 
 function isPrivateThread(ev) {
   if (typeof ev?.isGroup === "boolean") return !ev.isGroup;
@@ -755,17 +762,19 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
         map.set(id, { id, name: String(g?.name || id).trim() });
       }
     }
-    try {
-      const threads = await getThreadListSafe(api, 60, null, ["INBOX"]);
-      if (Array.isArray(threads)) {
-        for (const t of threads) {
-          if (t?.isGroup && t?.threadID) {
-            const id = String(t.threadID).trim();
-            map.set(id, { id, name: String(t.threadName || t.name || map.get(id)?.name || id).trim() });
+    for (const folder of [["INBOX"], ["PENDING"], ["OTHER"]]) {
+      try {
+        const threads = await getThreadListSafe(api, 60, null, folder);
+        if (Array.isArray(threads)) {
+          for (const t of threads) {
+            if (t?.isGroup && t?.threadID) {
+              const id = String(t.threadID).trim();
+              map.set(id, { id, name: String(t.threadName || t.name || map.get(id)?.name || id).trim() });
+            }
           }
         }
-      }
-    } catch {}
+      } catch {}
+    }
     const cur = String(currentTid || "").trim();
     if (/^\d{6,30}$/.test(cur) && !map.has(cur)) {
       map.set(cur, { id: cur, name: cur });
@@ -1132,18 +1141,24 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
     discRunning = true;
     try {
       const d = loadData(), known = new Map((d.botGroups || []).map(g => [String(g.id), g]));
-      let cur = null;
-      for (let p = 0; p < 6; p++) {
-        const list = await getThreadListSafe(api, 40, cur, ["INBOX"]);
-        if (!Array.isArray(list) || !list.length) break;
-        for (const t of list) {
-          if (t?.isGroup && t?.threadID) { const id = String(t.threadID), name = t.threadName || id; known.set(id, { id, name }); threadTitleCache.set(id, { name, at: Date.now() }); }
+      for (const folder of [["INBOX"], ["PENDING"], ["OTHER"]]) {
+        let cur = null;
+        for (let p = 0; p < 5; p++) {
+          const list = await getThreadListSafe(api, 40, cur, folder);
+          if (!Array.isArray(list) || !list.length) break;
+          for (const t of list) {
+            if (t?.isGroup && t?.threadID) {
+              const id = String(t.threadID), name = t.threadName || t.name || id;
+              known.set(id, { id, name });
+              threadTitleCache.set(id, { name, at: Date.now() });
+            }
+          }
+          if (list.length < 40) break;
+          const nxt = Number(list[list.length - 1].timestamp);
+          if (!Number.isSafeInteger(nxt) || nxt <= 0 || nxt === cur) break;
+          cur = nxt;
+          await humanDelay(2500, 4800);
         }
-        if (list.length < 40) break;
-        const nxt = Number(list[list.length - 1].timestamp);
-        if (!Number.isSafeInteger(nxt) || nxt <= 0 || nxt === cur) break;
-        cur = nxt;
-        await humanDelay(3200, 6200);
       }
       d.botGroups = [...known.values()]; d.groupsUpdatedAt = new Date().toISOString(); saveData(d);
       return true;
@@ -1163,6 +1178,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
       const ds = getSessionDeveloperSettings(latest); config.DEV_ID = ds.id; config.DEV_IDS = ds.ids;
 
       const targets = [
+        ...(config.NICK_GUARD_ENABLED ? [{ id: String(BOT_ID), nickname: config.BOT_NICK, label: "البوت" }] : []),
         ...(config.DEV_NICK_GUARD_ENABLED ? config.DEV_IDS.filter(id => id !== String(BOT_ID)).map(id => ({ id, nickname: config.DEV_NICK, label: "المطور" })) : [])
       ].filter(t => t.nickname?.trim());
       if (!targets.length) return;
@@ -1252,7 +1268,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
       return;
     }
 
-    const evTid = String(event.threadID || "");
+    const evTid = String(event.threadID || event.senderID || "");
     if (evTid && loadData().mutedGroups?.[evTid] === true) return;
 
     const evType = String(event.logMessageType || event.type || "");
@@ -1274,7 +1290,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
       }
     }
 
-    if (["message", "message_reply"].includes(event.type) && evTid && !event.__remote) remotePush(event);
+    if (["message", "message_reply"].includes(event.type) && evTid && !event.__remote) remotePush({ ...event, threadID: evTid });
     if (["message", "message_reply"].includes(event.type) && evTid) {
       const snd = String(event.senderID || "");
       if (snd && snd !== String(BOT_ID)) {
@@ -1313,7 +1329,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
 
     if (!isSelfAccount && data.autoReplyEnabled?.[evTid] === true && Array.isArray(data.autoReplyMessages)) {
       const pool = data.autoReplyMessages.filter(v => typeof v === "string" && v.trim());
-      if (pool.length) { try { await sendWithTyping3s(api, pool[Math.floor(Math.random() * pool.length)], event.threadID, event.messageID); } catch {} }
+      if (pool.length) { try { await sendWithTyping3s(api, pool[Math.floor(Math.random() * pool.length)], evTid, event.messageID); } catch {} }
     }
 
     let liveCfg = config;
@@ -1328,9 +1344,9 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
       if (!privateConfig.authorizedUsers.has(senderID)) {
         if (body === `رمز ${privateConfig.passcode}`) {
           privateConfig.authorizedUsers.add(senderID);
-          await sendWithTyping3s(api, "✅ تم التحقق من الرمز وتفعيل الجلسة الخاصة.", event.threadID, event.messageID, true).catch(() => {});
+          await sendWithTyping3s(api, "✅ تم التحقق من الرمز وتفعيل الجلسة الخاصة.", evTid, event.messageID, true).catch(() => {});
         } else {
-          await sendWithTyping3s(api, "🔒 الخاص محمي. أرسل: رمز <كلمة_المرور>", event.threadID, event.messageID, true).catch(() => {});
+          await sendWithTyping3s(api, "🔒 الخاص محمي. أرسل: رمز <كلمة_المرور>", evTid, event.messageID, true).catch(() => {});
         }
         return;
       }
@@ -1342,7 +1358,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
         if (code) {
           privateConfig.passcode = code;
           privateConfig.authorizedUsers.clear();
-          await sendWithTyping3s(api, `🔐 تم تعيين رمز حماية الخاص: ${code}`, event.threadID, event.messageID, isPrivate).catch(() => {});
+          await sendWithTyping3s(api, `🔐 تم تعيين رمز حماية الخاص: ${code}`, evTid, event.messageID, isPrivate).catch(() => {});
           return;
         }
       }
@@ -1350,7 +1366,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
         privateConfig.passcode = "";
         privateConfig.encryptReplies = false;
         privateConfig.authorizedUsers.clear();
-        await sendWithTyping3s(api, "🔓 تم إلغاء قفل الخاص وإيقاف التشفير.", event.threadID, event.messageID, isPrivate).catch(() => {});
+        await sendWithTyping3s(api, "🔓 تم إلغاء قفل الخاص وإيقاف التشفير.", evTid, event.messageID, isPrivate).catch(() => {});
         return;
       }
       if (body === "خاص مشفر تشغيل" || body === "خاص مشفر ايقاف") {
@@ -1358,7 +1374,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
         await sendWithTyping3s(
           api,
           privateConfig.encryptReplies ? "🛡️ تم تفعيل تشفير ردود الخاص (ENC:...)." : "🔓 تم إيقاف تشفير ردود الخاص.",
-          event.threadID,
+          evTid,
           event.messageID,
           isPrivate
         ).catch(() => {});
@@ -1370,7 +1386,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
       await sendWithTyping3s(
         api,
         `🐍 كود أداة Python:\n\`\`\`python\n${PYTHON_TOOL_SCRIPT}\n\`\`\``,
-        event.threadID,
+        evTid,
         event.messageID,
         isPrivate
       ).catch(() => {});
@@ -1378,53 +1394,53 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
     }
 
     if (body.toLowerCase() === "ping") {
-      await sendWithTyping3s(api, "⚡ شغال وجاهز.", event.threadID, event.messageID, isPrivate).catch(() => {});
+      await sendWithTyping3s(api, "⚡ شغال وجاهز.", evTid, event.messageID, isPrivate).catch(() => {});
       return;
     }
     if (body === "كلمة") {
       const w = RANDOM_WORDS[Math.floor(Math.random() * RANDOM_WORDS.length)];
-      await sendWithTyping3s(api, `✨ كلمة: ${w}`, event.threadID, event.messageID, isPrivate).catch(() => {});
+      await sendWithTyping3s(api, `✨ كلمة: ${w}`, evTid, event.messageID, isPrivate).catch(() => {});
       return;
     }
     if (body === "كذا") {
       const k = RANDOM_KAZA[Math.floor(Math.random() * RANDOM_KAZA.length)];
-      await sendWithTyping3s(api, k, event.threadID, event.messageID, isPrivate).catch(() => {});
+      await sendWithTyping3s(api, k, evTid, event.messageID, isPrivate).catch(() => {});
       return;
     }
     if (body.startsWith("كرر ")) {
       const rep = body.slice(4).trim();
       if (rep) {
-        await sendWithTyping3s(api, rep, event.threadID, event.messageID, isPrivate).catch(() => {});
+        await sendWithTyping3s(api, rep, evTid, event.messageID, isPrivate).catch(() => {});
         return;
       }
     }
 
     if (isAdmin && /^(?:\/|!)?يافليكس$/i.test(body)) {
-      await sendWithTyping3s(api, "نعم ياربي", event.threadID, event.messageID, isPrivate).catch(() => {});
+      await sendWithTyping3s(api, "نعم ياربي", evTid, event.messageID, isPrivate).catch(() => {});
       return;
     }
 
     if (isSelfAccount || new Set([...(config.DEV_IDS || []), config.DEV_ID].filter(Boolean).map(String)).has(senderID)) {
       if (body === "._.") {
-        await sendWithTyping3s(api, "نحبك يا خالقي", event.threadID, undefined, isPrivate).catch(() => {});
+        await sendWithTyping3s(api, "نحبك يا خالقي", evTid, undefined, isPrivate).catch(() => {});
         return;
       }
       if (body === "مح" && event.messageID && typeof api.setMessageReactionMqtt === "function") {
-        try { await api.setMessageReactionMqtt("❤️", String(event.messageID), String(event.threadID)); } catch {}
+        try { await api.setMessageReactionMqtt("❤️", String(event.messageID), evTid); } catch {}
         return;
       }
     }
 
     const normTxt = (t) => String(t || "").replace(/[\u064B-\u065F\u0670]/g, "").replace(/\s+/g, " ").trim().toLowerCase();
-    if (isAdmin && event.threadID) {
-      const grpTitle = await resolveGroupTitle(event.threadID, event), nt = normTxt(grpTitle), nb = normTxt(body);
+    if (isAdmin && evTid) {
+      const grpTitle = await resolveGroupTitle(evTid, event), nt = normTxt(grpTitle), nb = normTxt(body);
       if (nt && nb.startsWith(nt)) {
         const after = body.replace(/\s+/g, " ").trim().slice(grpTitle.replace(/\s+/g, " ").trim().length).trim();
         if (after) body = after.startsWith(PREFIX) ? after : `${PREFIX}${after}`;
       }
     }
 
-    const builtIn = ["penterest", "مدة", "appstate", "groups", "cockis", "addadminbot", "adminbot", "orders", "addlock", "devil", "طلبات", "python"];
+    const builtIn = ["penterest", "مدة", "appstate", "groups", "control", "تحكم", "cockis", "addadminbot", "adminbot", "orders", "addlock", "devil", "طلبات", "python"];
     const rxBuiltIn = new RegExp(`^(?:\\/|!)?(?:طلبات\\s+صداقة|${builtIn.join("|")})(\\s|$)`, "i");
     let cmd = null, args = [];
 
@@ -1433,6 +1449,8 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
       cmd = "طلبات"; args = rest ? ["طلبات", ...rest.split(/\s+/)] : ["طلبات"]; args.rawText = rest;
     } else if (body.startsWith(PREFIX)) {
       args = body.slice(PREFIX.length).trim().split(/\s+/); cmd = args[0].toLowerCase();
+    } else if (rxBuiltIn.test(body)) {
+      args = body.replace(/^(?:\/|!)/, "").trim().split(/\s+/); cmd = args[0].toLowerCase();
     } else if (data.freePrefix) {
       args = body.trim().split(/\s+/); cmd = args[0].toLowerCase();
     }
@@ -1445,97 +1463,197 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
     if (builtIn.includes(cmd) && !commands[cmd]) {
       const pub = data.publicMode !== false;
       if (!["مدة", "penterest", "orders", "python"].includes(cmd) && !canExecuteCommand({ cmd, isDeveloper, isOwner, isAdmin, publicMode: pub })) { stats.recordUnauthorized(cmd); return; }
-      stats.recordCommand(cmd, senderID, event.threadID);
+      stats.recordCommand(cmd, senderID, evTid);
 
       if (cmd === "python") {
-        await sendWithTyping3s(api, `🐍 كود أداة Python:\n\`\`\`python\n${PYTHON_TOOL_SCRIPT}\n\`\`\``, event.threadID, event.messageID, isPrivate).catch(() => {});
+        await sendWithTyping3s(api, `🐍 كود أداة Python:\n\`\`\`python\n${PYTHON_TOOL_SCRIPT}\n\`\`\``, evTid, event.messageID, isPrivate).catch(() => {});
         return;
       }
 
       if (cmd === "مدة") {
-        await sendWithTyping3s(api, ["𝗙𝗘𝗟𝗜𝗫 𝗦𝗧𝗔𝗧𝗨𝗦", `𝗨𝗣𝗧𝗜𝗠𝗘: ${formatUptime(Date.now() - startTime)}`, `𝗥𝗔𝗠: ${formatRamUsage()}`, `𝗡𝗢𝗗𝗘.𝗝𝗦: ${process.version}`, `𝗣𝗥𝗘𝗙𝗜𝗫: ${PREFIX}`, `𝗜𝗗 𝗕𝗢𝗧: ${BOT_ID || "غير متاح"}`, `𝗜𝗗 𝗗𝗘𝗩𝗘𝗟𝗢𝗣𝗘𝗥: ${(devIds.length ? devIds : [config.DEV_ID]).filter(Boolean).join(", ") || "غير محدد"}`].join("\n"), event.threadID, event.messageID, isPrivate).catch(() => {});
+        await sendWithTyping3s(api, ["𝗙𝗘𝗟𝗜𝗫 𝗦𝗧𝗔𝗧𝗨𝗦", `𝗨𝗣𝗧𝗜𝗠𝗘: ${formatUptime(Date.now() - startTime)}`, `𝗥𝗔𝗠: ${formatRamUsage()}`, `𝗡𝗢𝗗𝗘.𝗝𝗦: ${process.version}`, `𝗣𝗥𝗘𝗙𝗜𝗫: ${PREFIX}`, `𝗜𝗗 𝗕𝗢𝗧: ${BOT_ID || "غير متاح"}`, `𝗜𝗗 𝗗𝗘𝗩𝗘𝗟𝗢𝗣𝗘𝗥: ${(devIds.length ? devIds : [config.DEV_ID]).filter(Boolean).join(", ") || "غير محدد"}`].join("\n"), evTid, event.messageID, isPrivate).catch(() => {});
         return;
       }
 
       if (cmd === "appstate") {
-        if (!isDeveloper) { await sendWithTyping3s(api, "⛔ للمطور فقط.", event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
+        if (!isDeveloper) { await sendWithTyping3s(api, "⛔ للمطور فقط.", evTid, event.messageID, isPrivate).catch(() => {}); return; }
         const mode = String(args[2] || "").toLowerCase();
         if (String(args[1] || "").toLowerCase() === "تجديد") {
           if (["تشغيل", "on", "start"].includes(mode)) {
             const d = loadData(); d.appstateAutoRenew = true; saveData(d);
             const r = await renewAppStateCookies(); startAppStateAutoRenew();
-            await sendWithTyping3s(api, r.ok ? `✅ تم تفعيل وتحديث الكوكيز (${r.count}).` : `✅ تم تفعيل التجديد التلقائي.\n⚠️ ${r.reason}`, event.threadID, event.messageID, isPrivate).catch(() => {});
+            await sendWithTyping3s(api, r.ok ? `✅ تم تفعيل وتحديث الكوكيز (${r.count}).` : `✅ تم تفعيل التجديد التلقائي.\n⚠️ ${r.reason}`, evTid, event.messageID, isPrivate).catch(() => {});
             return;
           }
           if (["ايقاف", "إيقاف", "off", "stop"].includes(mode)) {
             const d = loadData(); d.appstateAutoRenew = false; saveData(d); stopAppStateAutoRenew();
-            await sendWithTyping3s(api, "🛑 تم إيقاف تجديد الكوكيز.", event.threadID, event.messageID, isPrivate).catch(() => {});
+            await sendWithTyping3s(api, "🛑 تم إيقاف تجديد الكوكيز.", evTid, event.messageID, isPrivate).catch(() => {});
             return;
           }
         }
-        await sendWithTyping3s(api, `استخدم:\n${PREFIX}appstate تجديد تشغيل\n${PREFIX}appstate تجديد ايقاف`, event.threadID, event.messageID, isPrivate).catch(() => {});
+        await sendWithTyping3s(api, `استخدم:\n${PREFIX}appstate تجديد تشغيل\n${PREFIX}appstate تجديد ايقاف`, evTid, event.messageID, isPrivate).catch(() => {});
         return;
       }
 
       if (cmd === "cockis") {
-        if (!isDeveloper) { await sendWithTyping3s(api, "⛔ للمطور فقط.", event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
+        if (!isDeveloper) { await sendWithTyping3s(api, "⛔ للمطور فقط.", evTid, event.messageID, isPrivate).catch(() => {}); return; }
         const ex = await extractCurrentAppState(), list = ex.ok && Array.isArray(ex.state) ? ex.state : (Array.isArray(appState) ? appState : []);
         const keys = new Set(list.map(c => String(c?.key || "").toLowerCase())), okEss = keys.has("c_user") && (keys.has("xs") || keys.has("datr"));
-        await sendWithTyping3s(api, ["🍪 فحص الكوكيز:", `• الحالة: ${okEss && reportedOnline ? "✅ جيدة وفعّالة" : "⚠️ تحتاج مراجعة"}`, `• عدد العناصر: ${list.length}`, `• التجديد التلقائي (كل 5 ساعات): ${loadData().appstateAutoRenew !== false ? "مفعل 🔄" : "متوقف 🛑"}`].join("\n"), event.threadID, event.messageID, isPrivate).catch(() => {});
+        await sendWithTyping3s(api, ["🍪 فحص الكوكيز:", `• الحالة: ${okEss && reportedOnline ? "✅ جيدة وفعّالة" : "⚠️ تحتاج مراجعة"}`, `• عدد العناصر: ${list.length}`, `• التجديد التلقائي (كل 5 ساعات): ${loadData().appstateAutoRenew !== false ? "مفعل 🔄" : "متوقف 🛑"}`].join("\n"), evTid, event.messageID, isPrivate).catch(() => {});
         return;
       }
 
       if (cmd === "addadminbot") {
-        if (!isDeveloper && !isOwner) { await sendWithTyping3s(api, "⛔ للمطور أو المالك فقط.", event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
+        if (!isDeveloper && !isOwner) { await sendWithTyping3s(api, "⛔ للمطور أو المالك فقط.", evTid, event.messageID, isPrivate).catch(() => {}); return; }
         const tid = String(args[1] || event?.messageReply?.senderID || Object.keys(event?.mentions || {})[0] || "").trim();
-        if (!/^[0-9]{5,25}$/.test(tid)) { await sendWithTyping3s(api, "❌ اكتب ID الحساب أو ردّ على رسالته.", event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
+        if (!/^[0-9]{5,25}$/.test(tid)) { await sendWithTyping3s(api, "❌ اكتب ID الحساب أو ردّ على رسالته.", evTid, event.messageID, isPrivate).catch(() => {}); return; }
         const d = loadData(); d.admins = [...new Set([...(d.admins || []).map(String), tid])]; saveData(d);
-        await sendWithTyping3s(api, `✅ تم إضافة (${tid}) إلى أدمن البوت.`, event.threadID, event.messageID, isPrivate).catch(() => {});
+        await sendWithTyping3s(api, `✅ تم إضافة (${tid}) إلى أدمن البوت.`, evTid, event.messageID, isPrivate).catch(() => {});
         return;
       }
 
       if (cmd === "adminbot") {
-        if (!isDeveloper && !isOwner) { await sendWithTyping3s(api, "⛔ للمطور أو المالك فقط.", event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
+        if (!isDeveloper && !isOwner) { await sendWithTyping3s(api, "⛔ للمطور أو المالك فقط.", evTid, event.messageID, isPrivate).catch(() => {}); return; }
         const d = loadData(), list = [...new Set((d.admins || []).map(String).filter(x => /^[0-9]{5,25}$/.test(x)))];
         const a1 = String(args[1] || "").trim();
         if (/^\d+$/.test(a1)) {
           const i = parseInt(a1, 10) - 1;
-          if (i < 0 || i >= list.length) { await sendWithTyping3s(api, "❌ رقم غير صحيح.", event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
+          if (i < 0 || i >= list.length) { await sendWithTyping3s(api, "❌ رقم غير صحيح.", evTid, event.messageID, isPrivate).catch(() => {}); return; }
           const rem = list[i]; d.admins = list.filter((_, idx) => idx !== i); saveData(d);
-          await sendWithTyping3s(api, `🗑️ تم حذف (${rem}).`, event.threadID, event.messageID, isPrivate).catch(() => {});
+          await sendWithTyping3s(api, `🗑️ تم حذف (${rem}).`, evTid, event.messageID, isPrivate).catch(() => {});
           return;
         }
-        await sendWithTyping3s(api, list.length ? ["🛡️ أدمن البوت:", ...list.map((id, i) => `${i + 1}. 🆔 ${id}`), "", "للحذف: adminbot [الرقم]"].join("\n") : "📋 لا يوجد أدمن مضافون.", event.threadID, event.messageID, isPrivate).catch(() => {});
+        await sendWithTyping3s(api, list.length ? ["🛡️ أدمن البوت:", ...list.map((id, i) => `${i + 1}. 🆔 ${id}`), "", "للحذف: adminbot [الرقم]"].join("\n") : "📋 لا يوجد أدمن مضافون.", evTid, event.messageID, isPrivate).catch(() => {});
         return;
       }
 
       if (cmd === "orders") {
         const cats = [
           { name: "ترفيه وأدوات", cmds: [["penterest", "بحث صور بنترست حتى 5 صور."], ["يافليكس", "رد فوري للأدمن والمطور (نعم ياربي)."], ["ping / كلمة / كذا / كرر / python", "أوامر سريعة مع كتابة وتأخير 3 ثواني."]] },
-          { name: "إدارة القروبات والطلبات", cmds: [["groups", "قائمة القروبات والطلبات (ارسال / اسم / فك / كنية / قبول)."], ["addlock", "حفظ/مسح في كل القروبات + addlock groups [رقم] للتشغيل بصمت."], ["devil", "إرسال متقطع بمدى ثواني ثم 16 دقيقة وهروب."], ["طلبات صداقة", "عرض وقبول أو حذف طلبات الصداقة."]] },
+          { name: "إدارة القروبات والتحكم", cmds: [["groups", "قائمة القروبات والطلبات (ارسال / اسم / فك / كنية / قبول)."], ["control / تحكم", "التحكم بالمحادثات وإرسال رسائل أو مشفرة أو تنفيذ أمر فيها."], ["addlock", "حفظ/مسح في كل القروبات + addlock groups [رقم] للتشغيل بصمت."], ["devil", "إرسال متقطع بمدى ثواني ثم 16 دقيقة وهروب."], ["طلبات صداقة", "عرض وقبول أو حذف طلبات الصداقة."]] },
           { name: "الصلاحيات والجلسة والخاص", cmds: [["addadminbot", "إضافة أدمن للبوت."], ["adminbot", "عرض وحذف أدمن البوت."], ["appstate", "تشغيل/إيقاف تجديد الكوكيز كل 5 ساعات."], ["cockis", "فحص حالة الكوكيز."], ["خاص تشفير / خاص فك / خاص مشفر", "قفل وتشفير رسائل الخاص."]] },
           { name: "النظام", cmds: [["مدة", "حالة التشغيل والذاكرة والمعرّفات."]] }
         ];
         const rawN = String(args[1] || "").trim();
         if (/^\d+$/.test(rawN)) {
           const c = cats[parseInt(rawN, 10) - 1];
-          if (!c) { await sendWithTyping3s(api, "❌ رقم غير موجود.", event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
-          await sendWithTyping3s(api, [`📂 ${c.name} (${c.cmds.length})`, "────────────", ...c.cmds.map(([x, y], i) => `${i + 1}. ${x} — ${y}`)].join("\n"), event.threadID, event.messageID, isPrivate).catch(() => {});
+          if (!c) { await sendWithTyping3s(api, "❌ رقم غير موجود.", evTid, event.messageID, isPrivate).catch(() => {}); return; }
+          await sendWithTyping3s(api, [`📂 ${c.name} (${c.cmds.length})`, "────────────", ...c.cmds.map(([x, y], i) => `${i + 1}. ${x} — ${y}`)].join("\n"), evTid, event.messageID, isPrivate).catch(() => {});
           return;
         }
-        await sendWithTyping3s(api, ["📚 الفئات:", ...cats.map((c, i) => `${c.name} (${c.cmds.length}) ${i + 1}`), "", "اكتب: orders [الرقم]"].join("\n"), event.threadID, event.messageID, isPrivate).catch(() => {});
+        await sendWithTyping3s(api, ["📚 الفئات:", ...cats.map((c, i) => `${c.name} (${c.cmds.length}) ${i + 1}`), "", "اكتب: orders [الرقم]"].join("\n"), evTid, event.messageID, isPrivate).catch(() => {});
+        return;
+      }
+
+      if (cmd === "control" || cmd === "تحكم") {
+        if (!isDeveloper && !isOwner && !isAdmin) {
+          await sendWithTyping3s(api, "⛔ هذا الأمر مخصص للأدمن والمطور فقط.", evTid, event.messageID, isPrivate).catch(() => {});
+          return;
+        }
+        const key = `${senderID}:${evTid}`;
+        const sub = String(args.rawText || args.slice(1).join(" ") || "").trim();
+        if (!sub || /^(قائمة|list)$/i.test(sub)) {
+          let inbox = [], pending = [];
+          try { inbox = (await getThreadListSafe(api, 40, null, ["INBOX"])) || []; } catch {}
+          try { pending = (await getThreadListSafe(api, 30, null, ["PENDING", "OTHER"])) || []; } catch {}
+          const entries = [], lines = ["━━━━━━ 📬 المحادثات والخاص ━━━━━━"];
+          for (const t of [...inbox, ...pending]) {
+            const tid = String(t?.threadID || "").trim();
+            if (!tid || entries.some(x => x.threadID === tid)) continue;
+            const isGrp = t?.isGroup === true;
+            const nm = String(t?.threadName || t?.name || tid).trim();
+            entries.push({ threadID: tid, name: nm, isGroup: isGrp });
+            lines.push(`${entries.length}. ${isGrp ? "👥" : "👤"} ${nm}\n    🆔 ${tid}`);
+          }
+          if (!entries.length) lines.push("لا توجد محادثات متاحة حالياً.");
+          lines.push("", "اختر رقماً: تحكم [رقم]", "• تحكم ارسال [النص] أو تحكم ارسال مشفر [النص]", "• تحكم امر [الأمر]");
+          groupControlStates.set(key, { entries, selected: null });
+          await sendWithTyping3s(api, lines.join("\n"), evTid, event.messageID, isPrivate).catch(() => {});
+          return;
+        }
+
+        const parts = sub.split(/\s+/);
+        const fw = String(parts[0] || "").toLowerCase();
+        const st = groupControlStates.get(key);
+        if (/^\d+$/.test(fw) || ["اختيار", "select"].includes(fw)) {
+          const num = parseInt(/^\d+$/.test(fw) ? fw : parts[1], 10);
+          if (!st?.entries?.length || !Number.isInteger(num) || num < 1 || num > st.entries.length) {
+            await sendWithTyping3s(api, "❌ اختر رقماً صحيحاً بعد عرض القائمة: تحكم", evTid, event.messageID, isPrivate).catch(() => {});
+            return;
+          }
+          const picked = st.entries[num - 1];
+          st.selected = picked;
+          await sendWithTyping3s(
+            api,
+            `✅ تم تحديد: ${picked.name}\n🆔 ${picked.threadID}\n• تحكم ارسال [الرسالة]\n• تحكم ارسال مشفر [الرسالة]\n• تحكم امر [الأمر]`,
+            evTid,
+            event.messageID,
+            isPrivate
+          ).catch(() => {});
+          return;
+        }
+
+        if (!st?.selected) {
+          await sendWithTyping3s(api, "⚠️ اختر محادثة أولاً: تحكم [رقم]", evTid, event.messageID, isPrivate).catch(() => {});
+          return;
+        }
+
+        const sel = st.selected;
+        const rest = sub.slice(parts[0].length).trim();
+        if (["ارسال", "إرسال", "send"].includes(fw)) {
+          if (!rest) {
+            await sendWithTyping3s(api, "❌ اكتب الرسالة المراد إرسالها.", evTid, event.messageID, isPrivate).catch(() => {});
+            return;
+          }
+          let outMsg = rest;
+          let isEnc = false;
+          if (/^مشفر\s+/i.test(rest)) {
+            outMsg = encryptPayload(rest.replace(/^مشفر\s+/i, "").trim());
+            isEnc = true;
+          }
+          await sendWithTyping3s(api, outMsg, sel.threadID, undefined, !sel.isGroup);
+          await sendWithTyping3s(
+            api,
+            `✅ تم ${isEnc ? "إرسال رسالة مشفرة" : "الإرسال"} إلى (${sel.name}).`,
+            evTid,
+            event.messageID,
+            isPrivate
+          ).catch(() => {});
+        } else if (["امر", "أمر", "cmd", "command"].includes(fw)) {
+          if (!rest) {
+            await sendWithTyping3s(api, "❌ اكتب الأمر المراد تنفيذه هناك.", evTid, event.messageID, isPrivate).catch(() => {});
+            return;
+          }
+          const cmdBody = rest.startsWith(PREFIX) ? rest : `${PREFIX}${rest}`;
+          const fakeEv = {
+            type: "message",
+            threadID: sel.threadID,
+            senderID: String(BOT_ID),
+            messageID: undefined,
+            __remote: true,
+            body: cmdBody,
+            isGroup: sel.isGroup,
+            mentions: {},
+            attachments: [],
+            timestamp: String(Date.now())
+          };
+          onEvent(null, fakeEv).catch(() => {});
+          await sendWithTyping3s(api, `⚡ تم تنفيذ الأمر (${cmdBody}) في (${sel.name}).`, evTid, event.messageID, isPrivate).catch(() => {});
+        } else {
+          await sendWithTyping3s(api, "❌ استخدم: تحكم ارسال [النص] أو تحكم ارسال مشفر [النص] أو تحكم امر [الأمر]", evTid, event.messageID, isPrivate).catch(() => {});
+        }
         return;
       }
 
       if (cmd === "addlock") {
         if (!isDeveloper && !isOwner && !isAdmin) {
-          await sendWithTyping3s(api, "⛔ هذا الأمر مخصص للإدارة والمطور فقط.", event.threadID, event.messageID, isPrivate).catch(() => {});
+          await sendWithTyping3s(api, "⛔ هذا الأمر مخصص للإدارة والمطور فقط.", evTid, event.messageID, isPrivate).catch(() => {});
           return;
         }
 
         const cfg = normalizeAllConfig();
         const cmdArgs = args.slice(1);
-        const currentTid = String(event.threadID || "");
+        const currentTid = String(evTid || "");
         const sub = String(cmdArgs[0] || "").toLowerCase();
         const menuKey = `${senderID}:${currentTid}`;
 
@@ -1601,7 +1719,8 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
         }
 
         if (sub === "on" || sub === "تفعيل") {
-          const targetIds = [currentTid].filter(Boolean);
+          const allGroups = await listAllBotGroups(currentTid);
+          const targetIds = [...new Set([...allGroups.map((g) => g.id), ...Object.keys(cfg), currentTid].filter(Boolean))];
           for (const id of targetIds) {
             if (!cfg[id]) {
               cfg[id] = { enabled: true, accounts: [], links: [], pending: 0, lastEventAt: 0, lastSuccessAt: 0 };
@@ -1611,15 +1730,16 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
             }
           }
           saveAddLockConfig(cfg);
-          await sendWithTyping3s(api, "✅ تم تفعيل AddLock في هذا القروب فقط.", currentTid, event.messageID, isPrivate).catch(() => {});
+          await sendWithTyping3s(api, `✅ تم تفعيل AddLock في جميع القروبات (${targetIds.length}).`, currentTid, event.messageID, isPrivate).catch(() => {});
           return;
         }
 
         if (sub === "off" || sub === "إيقاف" || sub === "ايقاف") {
-          if (cfg[currentTid]) cfg[currentTid].enabled = false;
-          runtimeFor(currentTid).queue = 0;
+          for (const id of Object.keys(cfg)) {
+            if (cfg[id]) cfg[id].enabled = false;
+          }
           saveAddLockConfig(cfg);
-          await sendWithTyping3s(api, "🔓 تم إيقاف AddLock في هذا القروب.", currentTid, event.messageID, isPrivate).catch(() => {});
+          await sendWithTyping3s(api, "🔓 تم إيقاف AddLock في جميع القروبات.", currentTid, event.messageID, isPrivate).catch(() => {});
           return;
         }
 
@@ -1659,10 +1779,13 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
         }
 
         if (sub === "clear" || sub === "مسح") {
-          delete cfg[currentTid];
-          runtimeFor(currentTid).queue = 0;
+          for (const id of Object.keys(cfg)) {
+            delete cfg[id];
+            const state = runtimeFor(id);
+            state.queue = 0;
+          }
           saveAddLockConfig(cfg);
-          await sendWithTyping3s(api, "✅ تم مسح وإيقاف AddLock في هذا القروب.", currentTid, event.messageID, isPrivate).catch(() => {});
+          await sendWithTyping3s(api, "✅ تم مسح وإيقاف AddLock في جميع القروبات.", currentTid, event.messageID, isPrivate).catch(() => {});
           return;
         }
 
@@ -1693,7 +1816,8 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
           return;
         }
 
-        const targetGroups = [currentTid].filter(Boolean);
+        const allGroups = await listAllBotGroups(currentTid);
+        const targetGroups = [...new Set([...allGroups.map((g) => g.id), ...Object.keys(cfg), currentTid].filter(Boolean))];
         for (const gid of targetGroups) {
           if (!cfg[gid]) {
             cfg[gid] = { enabled: true, accounts: [], links: [], pending: 0, lastEventAt: 0, lastSuccessAt: 0 };
@@ -1711,7 +1835,8 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
         }
 
         let reply =
-          "✅ تم حفظ وتفعيل AddLock في هذا القروب فقط\n" +
+          "✅ تم حفظ وتجهيز AddLock في جميع القروبات\n" +
+          `🌐 عدد القروبات المشمولة: ${targetGroups.length}\n` +
           `👤 الحسابات المحفوظة: ${cfg[currentTid]?.accounts.length || clean.length}/${MAX_ADDLOCK_ACCOUNTS}`;
         if (failed.length) reply += `\n⚠️ تعذر حل ${failed.length} رابط.`;
 
@@ -1720,8 +1845,8 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
       }
 
       if (cmd === "devil") {
-        if (!isDeveloper && !isOwner && !isAdmin) { await sendWithTyping3s(api, "⛔ للإدارة والمطور فقط.", event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
-        const tid = String(event.threadID || "").trim(), raw = String(args.rawText || args.slice(1).join(" ") || "").trim();
+        if (!isDeveloper && !isOwner && !isAdmin) { await sendWithTyping3s(api, "⛔ للإدارة والمطور فقط.", evTid, event.messageID, isPrivate).catch(() => {}); return; }
+        const tid = String(evTid || "").trim(), raw = String(args.rawText || args.slice(1).join(" ") || "").trim();
         if (!raw || /^(off|ايقاف|إيقاف|stop)$/i.test(raw)) { clearDevilSession(tid); await sendWithTyping3s(api, "🛑 تم إيقاف devil.", tid, event.messageID, isPrivate).catch(() => {}); return; }
         const m = raw.match(/^(.*?)\s+(\d+)(?:s|ث)?\s+(\d+)(?:s|ث)?$/i);
         const txt = String(m?.[1] || "").trim(), minS = parseInt(m?.[2] || "", 10), maxS = parseInt(m?.[3] || "", 10);
@@ -1732,25 +1857,25 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
       }
 
       if (cmd === "طلبات") {
-        if (!isDeveloper && !isOwner && !isAdmin) { await sendWithTyping3s(api, "⛔ للإدارة والمطور فقط.", event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
+        if (!isDeveloper && !isOwner && !isAdmin) { await sendWithTyping3s(api, "⛔ للإدارة والمطور فقط.", evTid, event.messageID, isPrivate).catch(() => {}); return; }
         const key = `${senderID}:${evTid}`, sArgs = args.slice(1), act = String(sArgs[0] || "").toLowerCase();
         if (!act || ["قائمة", "list"].includes(act)) {
           const reqs = (await fcaBridge.getFriendRequestsCompat()).map(r => ({ userID: String(r?.userID || r?.id || "").trim(), name: String(r?.name || r?.userID || "مستخدم").trim() })).filter(x => /^[0-9]{5,25}$/.test(x.userID));
           friendRequestStates.set(key, { list: reqs });
-          if (!reqs.length) { await sendWithTyping3s(api, "📭 لا توجد طلبات صداقة.", event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
-          await sendWithTyping3s(api, [`👥 طلبات الصداقة (${reqs.length}):`, ...reqs.map((x, i) => `${i + 1}. ${x.name} (${x.userID})`), "", "• قبول: طلبات صداقة قبول [الرقم]", "• حذف: طلبات صداقة حذف [الرقم]"].join("\n"), event.threadID, event.messageID, isPrivate).catch(() => {});
+          if (!reqs.length) { await sendWithTyping3s(api, "📭 لا توجد طلبات صداقة.", evTid, event.messageID, isPrivate).catch(() => {}); return; }
+          await sendWithTyping3s(api, [`👥 طلبات الصداقة (${reqs.length}):`, ...reqs.map((x, i) => `${i + 1}. ${x.name} (${x.userID})`), "", "• قبول: طلبات صداقة قبول [الرقم]", "• حذف: طلبات صداقة حذف [الرقم]"].join("\n"), evTid, event.messageID, isPrivate).catch(() => {});
           return;
         }
         const st = friendRequestStates.get(key), num = parseInt(String(sArgs[1] || ""), 10);
-        if (!st?.list?.length || !Number.isInteger(num) || num < 1 || num > st.list.length) { await sendWithTyping3s(api, "❌ اعرض القائمة واختر رقماً صحيحاً.", event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
+        if (!st?.list?.length || !Number.isInteger(num) || num < 1 || num > st.list.length) { await sendWithTyping3s(api, "❌ اعرض القائمة واختر رقماً صحيحاً.", evTid, event.messageID, isPrivate).catch(() => {}); return; }
         const target = st.list[num - 1];
-        if (["قبول", "accept"].includes(act)) { await fcaBridge.acceptFriendRequestCompat(target.userID); st.list.splice(num - 1, 1); await sendWithTyping3s(api, `✅ تم قبول: ${target.name}`, event.threadID, event.messageID, isPrivate).catch(() => {}); }
-        else if (["حذف", "رفض", "delete", "reject"].includes(act)) { await fcaBridge.deleteFriendRequestCompat(target.userID); st.list.splice(num - 1, 1); await sendWithTyping3s(api, `🗑️ تم حذف: ${target.name}`, event.threadID, event.messageID, isPrivate).catch(() => {}); }
+        if (["قبول", "accept"].includes(act)) { await fcaBridge.acceptFriendRequestCompat(target.userID); st.list.splice(num - 1, 1); await sendWithTyping3s(api, `✅ تم قبول: ${target.name}`, evTid, event.messageID, isPrivate).catch(() => {}); }
+        else if (["حذف", "رفض", "delete", "reject"].includes(act)) { await fcaBridge.deleteFriendRequestCompat(target.userID); st.list.splice(num - 1, 1); await sendWithTyping3s(api, `🗑️ تم حذف: ${target.name}`, evTid, event.messageID, isPrivate).catch(() => {}); }
         return;
       }
 
       if (cmd === "groups") {
-        if (!isDeveloper && !isOwner && !isAdmin) { await sendWithTyping3s(api, "⛔ للإدارة والمطور فقط.", event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
+        if (!isDeveloper && !isOwner && !isAdmin) { await sendWithTyping3s(api, "⛔ للإدارة والمطور فقط.", evTid, event.messageID, isPrivate).catch(() => {}); return; }
         const key = `${senderID}:${evTid}`, sub = String(args.rawText || args.slice(1).join(" ") || "").trim();
         if (!sub || /^(قائمة|list)$/i.test(sub)) {
           let inbox = [], pending = [];
@@ -1764,52 +1889,52 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
           if (!anyP) lines.push("لا توجد طلبات مراسلة.");
           lines.push("", "اختر رقماً: groups [رقم]", "• groups ارسال [النص]", "• groups اسم [الاسم]", "• groups فك", "• groups كنية [ID] [الكنية]", "• groups قبول [نص اختياري]");
           groupControlStates.set(key, { entries, selected: null });
-          await sendWithTyping3s(api, lines.join("\n"), event.threadID, event.messageID, isPrivate).catch(() => {});
+          await sendWithTyping3s(api, lines.join("\n"), evTid, event.messageID, isPrivate).catch(() => {});
           return;
         }
         const parts = sub.split(/\s+/), fw = String(parts[0] || "").toLowerCase(), st = groupControlStates.get(key);
         if (/^\d+$/.test(fw) || ["اختيار", "select"].includes(fw)) {
           const num = parseInt(/^\d+$/.test(fw) ? fw : parts[1], 10);
-          if (!st?.entries?.length || !Number.isInteger(num) || num < 1 || num > st.entries.length) { await sendWithTyping3s(api, "❌ اختر رقماً صحيحاً من القائمة.", event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
+          if (!st?.entries?.length || !Number.isInteger(num) || num < 1 || num > st.entries.length) { await sendWithTyping3s(api, "❌ اختر رقماً صحيحاً من القائمة.", evTid, event.messageID, isPrivate).catch(() => {}); return; }
           const picked = st.entries[num - 1]; st.selected = picked;
-          await sendWithTyping3s(api, `✅ تم تحديد: ${picked.name}\n🆔 ${picked.threadID}\n• groups ارسال [الرسالة]\n• groups اسم [الاسم]\n• groups فك\n• groups كنية [ID] [الكنية]\n• groups قبول [نص اختياري]`, event.threadID, event.messageID, isPrivate).catch(() => {});
+          await sendWithTyping3s(api, `✅ تم تحديد: ${picked.name}\n🆔 ${picked.threadID}\n• groups ارسال [الرسالة]\n• groups اسم [الاسم]\n• groups فك\n• groups كنية [ID] [الكنية]\n• groups قبول [نص اختياري]`, evTid, event.messageID, isPrivate).catch(() => {});
           return;
         }
-        if (!st?.selected) { await sendWithTyping3s(api, "⚠️ اختر قروباً أو طلباً أولاً: groups [رقم]", event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
+        if (!st?.selected) { await sendWithTyping3s(api, "⚠️ اختر قروباً أو طلباً أولاً: groups [رقم]", evTid, event.messageID, isPrivate).catch(() => {}); return; }
         const sel = st.selected, rest = sub.slice(parts[0].length).trim();
         if (["ارسال", "إرسال", "send"].includes(fw)) {
-          if (!rest) { await sendWithTyping3s(api, "❌ اكتب الرسالة.", event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
+          if (!rest) { await sendWithTyping3s(api, "❌ اكتب الرسالة.", evTid, event.messageID, isPrivate).catch(() => {}); return; }
           await sendWithTyping3s(api, rest, sel.threadID, undefined, isPrivate);
-          await sendWithTyping3s(api, `✅ تم الإرسال إلى (${sel.name}).`, event.threadID, event.messageID, isPrivate).catch(() => {});
+          await sendWithTyping3s(api, `✅ تم الإرسال إلى (${sel.name}).`, evTid, event.messageID, isPrivate).catch(() => {});
         } else if (["اسم", "الاسم", "name"].includes(fw)) {
-          if (!rest) { await sendWithTyping3s(api, "❌ اكتب الاسم الجديد.", event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
+          if (!rest) { await sendWithTyping3s(api, "❌ اكتب الاسم الجديد.", evTid, event.messageID, isPrivate).catch(() => {}); return; }
           await setGroupNameCompat(rest, sel.threadID);
           const d = loadData(); d.savedGroupNames = { ...(d.savedGroupNames || {}), [sel.threadID]: rest }; saveData(d); sel.name = rest;
-          await sendWithTyping3s(api, `✅ تم تغيير الاسم إلى: ${rest}`, event.threadID, event.messageID, isPrivate).catch(() => {});
+          await sendWithTyping3s(api, `✅ تم تغيير الاسم إلى: ${rest}`, evTid, event.messageID, isPrivate).catch(() => {});
         } else if (["فك", "الغاء", "إلغاء", "unname"].includes(fw)) {
           const d = loadData(); if (d.savedGroupNames) { delete d.savedGroupNames[sel.threadID]; saveData(d); }
           nameLastAttempt.delete(String(sel.threadID));
-          await sendWithTyping3s(api, `🔓 تم إيقاف حماية اسم (${sel.name}).`, event.threadID, event.messageID, isPrivate).catch(() => {});
+          await sendWithTyping3s(api, `🔓 تم إيقاف حماية اسم (${sel.name}).`, evTid, event.messageID, isPrivate).catch(() => {});
         } else if (["كنية", "nick"].includes(fw)) {
           const np = rest.split(/\s+/), uid = String(np[0] || "").trim(), nk = np.slice(1).join(" ").trim();
-          if (!/^[0-9]{5,25}$/.test(uid) || !nk) { await sendWithTyping3s(api, "❌ الصيغة: groups كنية [ID] [الكنية]", event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
+          if (!/^[0-9]{5,25}$/.test(uid) || !nk) { await sendWithTyping3s(api, "❌ الصيغة: groups كنية [ID] [الكنية]", evTid, event.messageID, isPrivate).catch(() => {}); return; }
           await setNicknameCompat(nk, sel.threadID, uid);
-          await sendWithTyping3s(api, `✅ تم تغيير كنية (${uid}) إلى (${nk}).`, event.threadID, event.messageID, isPrivate).catch(() => {});
+          await sendWithTyping3s(api, `✅ تم تغيير كنية (${uid}) إلى (${nk}).`, evTid, event.messageID, isPrivate).catch(() => {});
         } else if (["قبول", "accept"].includes(fw)) {
           const greet = rest || "هلن 🪽";
           await sendWithTyping3s(api, greet, sel.threadID, undefined, isPrivate);
-          await sendWithTyping3s(api, `✅ تم القبول وإرسال: ${greet}`, event.threadID, event.messageID, isPrivate).catch(() => {});
+          await sendWithTyping3s(api, `✅ تم القبول وإرسال: ${greet}`, evTid, event.messageID, isPrivate).catch(() => {});
         } else {
-          await sendWithTyping3s(api, "❌ استخدم: ارسال / اسم / فك / كنية / قبول", event.threadID, event.messageID, isPrivate).catch(() => {});
+          await sendWithTyping3s(api, "❌ استخدم: ارسال / اسم / فك / كنية / قبول", evTid, event.messageID, isPrivate).catch(() => {});
         }
         return;
       }
 
       if (cmd === "penterest") {
         const q = String(args.rawText || args.slice(1).join(" ") || "").trim();
-        if (!q) { await sendWithTyping3s(api, `🖼️ مثال:\n${PREFIX}penterest anime wallpaper`, event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
+        if (!q) { await sendWithTyping3s(api, `🖼️ مثال:\n${PREFIX}penterest anime wallpaper`, evTid, event.messageID, isPrivate).catch(() => {}); return; }
         const imgs = await fetchPinterestImages(q, 5);
-        if (!imgs.length) { await sendWithTyping3s(api, `❌ لا توجد نتائج لـ: ${q}`, event.threadID, event.messageID, isPrivate).catch(() => {}); return; }
+        if (!imgs.length) { await sendWithTyping3s(api, `❌ لا توجد نتائج لـ: ${q}`, evTid, event.messageID, isPrivate).catch(() => {}); return; }
         const tmp = [], atts = [];
         try {
           for (let i = 0; i < imgs.length; i++) {
@@ -1822,10 +1947,10 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
               fs.writeFileSync(fp, buf); tmp.push(fp); atts.push(fs.createReadStream(fp));
             } catch {}
           }
-          await triggerTypingCompat(api, event.threadID);
+          await triggerTypingCompat(api, evTid);
           await new Promise((r) => setTimeout(r, 3000));
-          if (atts.length) await sendMessageAsync(api, { body: `🖼️ نتائج Pinterest (${atts.length}) لـ: ${q}`, attachment: atts }, event.threadID, event.messageID);
-          else await sendMessageAsync(api, `🖼️ صور Pinterest لـ (${q}):\n${imgs.join("\n")}`, event.threadID, event.messageID);
+          if (atts.length) await sendMessageAsync(api, { body: `🖼️ نتائج Pinterest (${atts.length}) لـ: ${q}`, attachment: atts }, evTid, event.messageID);
+          else await sendMessageAsync(api, `🖼️ صور Pinterest لـ (${q}):\n${imgs.join("\n")}`, evTid, event.messageID);
         } finally {
           for (const s of atts) { try { s.destroy(); } catch {} }
           for (const f of tmp) { try { fs.unlinkSync(f); } catch {} }
@@ -1839,10 +1964,10 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
     const cc = customCommands?.[cmd], hasCC = !commands[cmd] && cc?.enabled === true && (typeof cc.code === "string" || typeof cc.reply === "string");
     if (!commands[cmd] && !hasCC) return;
 
-    stats.recordCommand(cmd, senderID, event.threadID);
+    stats.recordCommand(cmd, senderID, evTid);
     if (!canExecuteCommand({ cmd, isDeveloper, isOwner, isAdmin, publicMode: data.publicMode !== false })) { stats.recordUnauthorized(cmd); return; }
 
-    await triggerTypingCompat(api, event.threadID);
+    await triggerTypingCompat(api, evTid);
     await new Promise((r) => setTimeout(r, 3000));
 
     try {
@@ -1850,7 +1975,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
         if (typeof cc.code === "string" && cc.code.trim()) {
           const fn = new Function("return (" + cc.code + ")")();
           if (typeof fn === "function") await fn(api, event, args, startTime, loadData, saveData, automicTimers, config, hostingInfo, botSentMessages, BOT_ID);
-        } else if (typeof cc.reply === "string") api.sendMessage(cc.reply, event.threadID);
+        } else if (typeof cc.reply === "string") api.sendMessage(cc.reply, evTid);
       } else {
         await commands[cmd](api, event, args, startTime, loadData, saveData, automicTimers, config, hostingInfo, botSentMessages, BOT_ID, Object.keys(commands), Object.keys(customCommands).filter(n => !commands[n] && customCommands[n]?.enabled === true), commands, { isDeveloper, isOwner, isAdmin });
       }
@@ -1865,7 +1990,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
       id: String(m?.messageID || ""),
       sender: String(m?.senderID || ""),
       senderName: String(m?.senderName || ""),
-      body: String(m?.body || ""),
+      body: decryptPayload(String(m?.body || "")),
       ts: Number(m?.timestamp) || Date.now(),
       attachments: (Array.isArray(m?.attachments) ? m.attachments : []).slice(0, 6).map(a => ({
         type: String(a?.type || "file"),
@@ -1873,7 +1998,6 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
         name: String(a?.filename || a?.name || "").slice(0, 80)
       }))
     });
-    // دفع الرسائل الجديدة للوحة بدل أن تسأل اللوحة فيسبوك كل بضع ثوانٍ (يقلل خطر الحظر).
     remotePush = (ev) => { try { process.send({ type: "remote:event", threadID: String(ev.threadID || ""), message: remoteMessageShape(ev) }); } catch {} };
     const reply = (id, payload) => { try { process.send({ type: "remote:result", id, ...payload }); } catch {} };
     process.on("message", async (msg) => {
@@ -1882,7 +2006,6 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
       try {
         const tid = String(msg.threadID || "").trim();
         if (msg.type === "remote:threads") {
-          // تخزين مؤقت 45 ثانية حتى لا نضغط على الحساب بطلبات متكررة.
           if (remoteThreadsCache.list && Date.now() - remoteThreadsCache.at < 45000 && !msg.force) return reply(id, { ok: true, threads: remoteThreadsCache.list, cached: true });
           const out = [], seen = new Set();
           for (const [tag, section] of [["INBOX", "inbox"], ["PENDING", "pending"], ["OTHER", "other"], ["ARCHIVED", "archived"]]) {
@@ -1892,7 +2015,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
               const tid = String(t?.threadID || "");
               if (!tid || seen.has(tid)) continue;
               seen.add(tid);
-              out.push({ id: tid, name: String(t.name || t.threadName || tid), isGroup: t.isGroup === true, section, snippet: String(t.snippet || "").slice(0, 80), unread: Number(t.unreadCount) || 0 });
+              out.push({ id: tid, name: String(t.name || t.threadName || tid), isGroup: t.isGroup === true, section, snippet: decryptPayload(String(t.snippet || "")).slice(0, 80), unread: Number(t.unreadCount) || 0 });
             }
             await humanDelay(300, 700);
           }
@@ -1915,7 +2038,6 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
           return reply(id, { ok: true });
         }
         if (msg.type === "remote:send") {
-          // رسالة عادية من حساب البوت؛ لا تمر عبر معالج الأوامر.
           await sendMessageAsync(api, text, tid);
           return reply(id, { ok: true });
         }
