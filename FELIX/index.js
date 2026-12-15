@@ -303,6 +303,7 @@ const decryptText = decryptPayload;
 
 function isPrivateThread(ev) {
   if (typeof ev?.isGroup === "boolean") return !ev.isGroup;
+  if (ev?.threadType !== undefined) return Number(ev.threadType) !== 2;
   return String(ev?.threadID || "") === String(ev?.senderID || "");
 }
 
@@ -582,7 +583,60 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
   currentBotId = BOT_ID;
   const fcaBridge = createFlexibleFcaBridge(api);
   const botOwnMessageIds = new Set(), friendRequestStates = new Map(), devilSessions = new Map(), addLockGroupMenus = new Map();
+  const privateListStates = new Map(), seenPrivateThreads = new Map();
   const recentCommandTriggers = new Map();
+
+  function trackPrivateThread(ev) {
+    const isGrp = typeof ev?.isGroup === "boolean"
+      ? ev.isGroup
+      : (ev?.threadType !== undefined ? Number(ev.threadType) === 2 : false);
+    const tid = String(ev?.threadID || ev?.senderID || "").trim();
+    if (!/^\d{5,30}$/.test(tid) || isGrp || tid === String(BOT_ID)) return;
+    const prev = seenPrivateThreads.get(tid);
+    const nm = String(ev?.senderName || ev?.threadName || prev?.name || tid).trim();
+    seenPrivateThreads.set(tid, { threadID: tid, name: nm, isGroup: false });
+  }
+
+  async function listPrivateThreadsOnly() {
+    const map = new Map();
+    for (const [tid, item] of seenPrivateThreads.entries()) {
+      map.set(tid, { threadID: tid, name: item.name || tid, isGroup: false });
+    }
+    for (const folder of [["INBOX"], ["PENDING"], ["OTHER"]]) {
+      try {
+        const list = (await getThreadListSafe(api, 50, null, folder)) || [];
+        for (const t of list) {
+          const tid = String(t?.threadID || t?.otherUserID || t?.userID || "").trim();
+          if (!/^\d{5,30}$/.test(tid) || tid === String(BOT_ID)) continue;
+          const isGrp = typeof t?.isGroup === "boolean"
+            ? t.isGroup
+            : (t?.threadType !== undefined ? Number(t.threadType) === 2 : false);
+          if (isGrp) continue;
+          const nm = String(t?.name || t?.threadName || t?.otherUserName || map.get(tid)?.name || tid).trim();
+          map.set(tid, { threadID: tid, name: nm, isGroup: false });
+        }
+      } catch {}
+    }
+
+    const unknownIds = [...map.values()]
+      .filter((x) => x.name === x.threadID)
+      .map((x) => x.threadID)
+      .slice(0, 15);
+
+    if (unknownIds.length && typeof api.getUserInfo === "function") {
+      try {
+        const info = await new Promise((resolve) => {
+          api.getUserInfo(unknownIds, (e, res) => resolve(e ? {} : (res || {})));
+        });
+        for (const uid of unknownIds) {
+          const uName = String(info?.[uid]?.name || info?.[uid]?.firstName || "").trim();
+          if (uName && map.has(uid)) map.get(uid).name = uName;
+        }
+      } catch {}
+    }
+
+    return [...map.values()];
+  }
 
   const origSend = api.sendMessage.bind(api);
   api.sendMessage = function (msg, tid, cb, replyId) {
@@ -641,7 +695,6 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
     tick();
   }
 
-  // ===== نظام AddLock (حفظ ومسح عبر كل القروبات + اختيار قروب عبر addlock groups [رقم] دون إرسال فيه) =====
   const ADD_TIMEOUT = 10000;
   const INFO_TIMEOUT = 8000;
   const MAX_ADDLOCK_ACCOUNTS = 5;
@@ -1258,6 +1311,10 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
     reportedOnline = true; sessionErrorLogged = false;
     try { stats.recordMessage(event); } catch {}
 
+    if (["message", "message_reply"].includes(event.type)) {
+      trackPrivateThread(event);
+    }
+
     if (["message_reaction", "messageReactionAdd"].includes(String(event.type || ""))) {
       const emo = String(event.reaction || event.logMessageData?.reaction || "").trim();
       const mid = String(event.messageID || "").trim(), rid = String(event.userID || event.senderID || "").trim();
@@ -1440,7 +1497,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
       }
     }
 
-    const builtIn = ["penterest", "مدة", "appstate", "groups", "control", "تحكم", "cockis", "addadminbot", "adminbot", "orders", "addlock", "devil", "طلبات", "python"];
+    const builtIn = ["penterest", "مدة", "appstate", "groups", "خاص", "private", "dm", "control", "تحكم", "cockis", "addadminbot", "adminbot", "orders", "addlock", "devil", "طلبات", "python"];
     const rxBuiltIn = new RegExp(`^(?:\\/|!)?(?:طلبات\\s+صداقة|${builtIn.join("|")})(\\s|$)`, "i");
     let cmd = null, args = [];
 
@@ -1530,7 +1587,7 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
       if (cmd === "orders") {
         const cats = [
           { name: "ترفيه وأدوات", cmds: [["penterest", "بحث صور بنترست حتى 5 صور."], ["يافليكس", "رد فوري للأدمن والمطور (نعم ياربي)."], ["ping / كلمة / كذا / كرر / python", "أوامر سريعة مع كتابة وتأخير 3 ثواني."]] },
-          { name: "إدارة القروبات والتحكم", cmds: [["groups", "قائمة القروبات والطلبات (ارسال / اسم / فك / كنية / قبول)."], ["control / تحكم", "التحكم بالمحادثات وإرسال رسائل أو مشفرة أو تنفيذ أمر فيها."], ["addlock", "حفظ/مسح في كل القروبات + addlock groups [رقم] للتشغيل بصمت."], ["devil", "إرسال متقطع بمدى ثواني ثم 16 دقيقة وهروب."], ["طلبات صداقة", "عرض وقبول أو حذف طلبات الصداقة."]] },
+          { name: "إدارة القروبات والخاص", cmds: [["خاص", "عرض محادثات الخاص فقط + إرسال + تنفيذ أوامر هناك."], ["groups", "قائمة القروبات والطلبات (ارسال / اسم / فك / كنية / قبول)."], ["control / تحكم", "التحكم بالمحادثات وإرسال رسائل أو مشفرة أو تنفيذ أمر فيها."], ["addlock", "حفظ/مسح في كل القروبات + addlock groups [رقم] للتشغيل بصمت."], ["devil", "إرسال متقطع بمدى ثواني ثم 16 دقيقة وهروب."], ["طلبات صداقة", "عرض وقبول أو حذف طلبات الصداقة."]] },
           { name: "الصلاحيات والجلسة والخاص", cmds: [["addadminbot", "إضافة أدمن للبوت."], ["adminbot", "عرض وحذف أدمن البوت."], ["appstate", "تشغيل/إيقاف تجديد الكوكيز كل 5 ساعات."], ["cockis", "فحص حالة الكوكيز."], ["خاص تشفير / خاص فك / خاص مشفر", "قفل وتشفير رسائل الخاص."]] },
           { name: "النظام", cmds: [["مدة", "حالة التشغيل والذاكرة والمعرّفات."]] }
         ];
@@ -1542,6 +1599,108 @@ fcaLogin({ appState }, { listenEvents: true, selfListen: true, updatePresence: f
           return;
         }
         await sendWithTyping3s(api, ["📚 الفئات:", ...cats.map((c, i) => `${c.name} (${c.cmds.length}) ${i + 1}`), "", "اكتب: orders [الرقم]"].join("\n"), evTid, event.messageID, isPrivate).catch(() => {});
+        return;
+      }
+
+      if (["خاص", "private", "dm"].includes(cmd)) {
+        if (!isDeveloper && !isOwner && !isAdmin) {
+          await sendWithTyping3s(api, "⛔ هذا الأمر مخصص للأدمن والمطور فقط.", evTid, event.messageID, isPrivate).catch(() => {});
+          return;
+        }
+        const key = `${senderID}:${evTid}`;
+        const sub = String(args.rawText || args.slice(1).join(" ") || "").trim();
+
+        if (!sub || /^(قائمة|list)$/i.test(sub)) {
+          const privList = await listPrivateThreadsOnly();
+          privateListStates.set(key, { entries: privList, selected: null });
+          if (!privList.length) {
+            await sendWithTyping3s(api, "📭 لا توجد محادثات خاصة ظاهرة حالياً.", evTid, event.messageID, isPrivate).catch(() => {});
+            return;
+          }
+          const lines = [
+            "━━━━━━ 👤 محادثات الخاص فقط ━━━━━━",
+            ...privList.map((p, i) => `${i + 1}. 👤 ${p.name}\n    🆔 ${p.threadID}`),
+            "",
+            "اختر رقماً: خاص [رقم]",
+            "• خاص ارسال [النص] أو خاص ارسال مشفر [النص]",
+            "• خاص امر [الأمر]"
+          ];
+          await sendWithTyping3s(api, lines.join("\n"), evTid, event.messageID, isPrivate).catch(() => {});
+          return;
+        }
+
+        const parts = sub.split(/\s+/);
+        const fw = String(parts[0] || "").toLowerCase();
+        const st = privateListStates.get(key);
+
+        if (/^\d+$/.test(fw) || ["اختيار", "select"].includes(fw)) {
+          const num = parseInt(/^\d+$/.test(fw) ? fw : parts[1], 10);
+          if (!st?.entries?.length || !Number.isInteger(num) || num < 1 || num > st.entries.length) {
+            await sendWithTyping3s(api, "❌ اختر رقماً صحيحاً بعد عرض القائمة: خاص", evTid, event.messageID, isPrivate).catch(() => {});
+            return;
+          }
+          const picked = st.entries[num - 1];
+          st.selected = picked;
+          await sendWithTyping3s(
+            api,
+            `✅ تم تحديد الخاص: ${picked.name}\n🆔 ${picked.threadID}\n• خاص ارسال [النص]\n• خاص ارسال مشفر [النص]\n• خاص امر [الأمر]`,
+            evTid,
+            event.messageID,
+            isPrivate
+          ).catch(() => {});
+          return;
+        }
+
+        if (!st?.selected) {
+          await sendWithTyping3s(api, "⚠️ اختر محادثة خاصة أولاً: خاص [رقم]", evTid, event.messageID, isPrivate).catch(() => {});
+          return;
+        }
+
+        const sel = st.selected;
+        const rest = sub.slice(parts[0].length).trim();
+
+        if (["ارسال", "إرسال", "send"].includes(fw)) {
+          if (!rest) {
+            await sendWithTyping3s(api, "❌ اكتب الرسالة المراد إرسالها.", evTid, event.messageID, isPrivate).catch(() => {});
+            return;
+          }
+          let outMsg = rest;
+          let isEnc = false;
+          if (/^مشفر\s+/i.test(rest)) {
+            outMsg = encryptPayload(rest.replace(/^مشفر\s+/i, "").trim());
+            isEnc = true;
+          }
+          await sendWithTyping3s(api, outMsg, sel.threadID, undefined, true);
+          await sendWithTyping3s(
+            api,
+            `✅ تم ${isEnc ? "إرسال رسالة مشفرة" : "الإرسال"} إلى الخاص (${sel.name}).`,
+            evTid,
+            event.messageID,
+            isPrivate
+          ).catch(() => {});
+        } else if (["امر", "أمر", "cmd", "command"].includes(fw)) {
+          if (!rest) {
+            await sendWithTyping3s(api, "❌ اكتب الأمر المراد تنفيذه هناك.", evTid, event.messageID, isPrivate).catch(() => {});
+            return;
+          }
+          const cmdBody = rest.startsWith(PREFIX) ? rest : `${PREFIX}${rest}`;
+          const fakeEv = {
+            type: "message",
+            threadID: sel.threadID,
+            senderID: String(BOT_ID),
+            messageID: undefined,
+            __remote: true,
+            body: cmdBody,
+            isGroup: false,
+            mentions: {},
+            attachments: [],
+            timestamp: String(Date.now())
+          };
+          onEvent(null, fakeEv).catch(() => {});
+          await sendWithTyping3s(api, `⚡ تم تنفيذ الأمر (${cmdBody}) في الخاص (${sel.name}).`, evTid, event.messageID, isPrivate).catch(() => {});
+        } else {
+          await sendWithTyping3s(api, "❌ استخدم: خاص ارسال [النص] أو خاص ارسال مشفر [النص] أو خاص امر [الأمر]", evTid, event.messageID, isPrivate).catch(() => {});
+        }
         return;
       }
 
